@@ -71,9 +71,6 @@ struct ContentView: View {
                 guard !items.isEmpty else { return }
                 loadPhotos(items)
             }
-            .simultaneousGesture(
-                TapGesture().onEnded { focused = nil }
-            )
             .sheet(isPresented: $showFilePicker) {
                 DocumentPicker { urls in
                     for u in urls { addFile(url: u) }
@@ -135,12 +132,26 @@ struct ContentView: View {
                     .onSubmit { focused = nil }
             }
 
-            Button("保存配置") {
+            Button {
                 focused = nil
                 saveConfig()
+            } label: {
+                HStack {
+                    Image(systemName: "square.and.arrow.down")
+                    Text("保存配置")
+                }
             }
-            .disabled((lanInput.isEmpty && wanInput.isEmpty && savedLan.isEmpty && savedWan.isEmpty)
-                      || (tokenInput.isEmpty && savedToken.isEmpty))
+            .buttonStyle(.borderless)          // Form 里必须显式给样式，否则点击区域异常
+            .contentShape(Rectangle())          // 扩大命中区域
+
+            // 提示基于「当前输入」而不是已保存的，避免填了还提示未填
+            let hasAddrNow = !lanInput.isEmpty || !wanInput.isEmpty
+            let hasTokenNow = !tokenInput.isEmpty
+            if !(hasAddrNow && hasTokenNow) {
+                Text(hasAddrNow ? "还差令牌" : (hasTokenNow ? "还差服务器地址" : "请填写服务器地址和令牌"))
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
 
             if ready {
                 Button("重新编辑配置") { startEditing() }
@@ -150,8 +161,6 @@ struct ContentView: View {
                     tokenInput = ""
                     statusText = "令牌已清除"
                 }
-            } else if let hint = SBStore.missingHint {
-                Text(hint).font(.footnote).foregroundStyle(.orange)
             }
         } header: {
             Text("第 1 步：填服务器信息")
@@ -285,14 +294,33 @@ struct ContentView: View {
 
     private func saveConfig() {
         var ok = true
-        if !lanInput.isEmpty { ok = SBStore.setLan(lanInput) && ok }
-        if !wanInput.isEmpty || !savedWan.isEmpty {
-            ok = SBStore.setWan(wanInput) && ok
-        }
-        if !tokenInput.isEmpty { ok = SBStore.setToken(tokenInput) && ok }
 
-        reloadConfig()
-        statusText = ok ? "配置已保存" : "保存失败：地址格式不对"
+        // 局域网：填了就覆盖，清空则删除
+        if lanInput.isEmpty {
+            SBStore.clearLan()
+        } else if !SBStore.setLan(lanInput) {
+            ok = false
+        }
+
+        // 公网：填了就覆盖，清空则删除
+        if wanInput.isEmpty {
+            SBStore.clearWan()
+        } else if !SBStore.setWan(wanInput) {
+            ok = false
+        }
+
+        // 令牌：填了就覆盖，清空不动（避免误删）
+        if !tokenInput.isEmpty, !SBStore.setToken(tokenInput) {
+            ok = false
+        }
+
+        if ok {
+            // 只有成功才回填，失败时保留用户输入，方便修改
+            reloadConfig()
+            statusText = "配置已保存"
+        } else {
+            statusText = "保存失败：地址格式不对"
+        }
         lanStatus = "未检测"
         wanStatus = "未检测"
     }
