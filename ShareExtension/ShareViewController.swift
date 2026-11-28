@@ -3,20 +3,28 @@ import UniformTypeIdentifiers
 
 /// 分享扩展：把文件 POST 到 ShareBridge
 ///
-/// 服务器地址与令牌**不打包在 IPA 里**，由主 App 首次填写后通过 App Group 共享。
-//
-/// 上传走服务端的「原始字节通道」：POST /api/upload?name=xxx，裸 body 流式写盘，
-/// 用 URLSession.uploadTask(fromFile:) 避免整个文件进内存。
-///
-/// 地址策略：局域网优先，失败回落公网。
+/// 配置来源：主 App 通过 App Group 写入。
+/// 若 App Group 在 TrollStore 环境下读不到（已知问题），
+/// 扩展会自动切到「内嵌配置」模式，让用户当场填一次，并存在本进程自己的
+/// UserDefaults 里，下次直接可用。
 class ShareViewController: UIViewController {
 
+    // UI
+    private let scroll = UIScrollView()
+    private let stack = UIStackView()
     private let iconView = UIImageView()
     private let titleLabel = UILabel()
     private let statusLabel = UILabel()
     private let detailLabel = UILabel()
     private let progressBar = UIProgressView(progressViewStyle: .default)
     private let closeButton = UIButton(type: .system)
+
+    // 内嵌配置控件
+    private let lanField = UITextField()
+    private let wanField = UITextField()
+    private let tokenField = UITextField()
+    private let saveButton = UIButton(type: .system)
+    private var configBox: UIStackView!
 
     private var uploadTask: URLSessionUploadTask?
     private var pendingFile: URL?
@@ -27,7 +35,6 @@ class ShareViewController: UIViewController {
 
     private lazy var session: URLSession = {
         let cfg = URLSessionConfiguration.default
-        // 局域网给短超时，尽快回落公网
         cfg.timeoutIntervalForRequest = 20
         cfg.timeoutIntervalForResource = 600
         cfg.waitsForConnectivity = false
@@ -38,89 +45,147 @@ class ShareViewController: UIViewController {
         super.viewDidLoad()
         setupUI()
 
-        guard SBStore.ready else {
-            let groupOK = SBStore.appGroupAvailable ? "App Group 可用" : "App Group 不可用"
-            let paths = SBStore.candidatePaths.map { $0.path }.joined(separator: "\n")
-            showResult(ok: false,
-                       title: "还没配置",
-                       detail: "先在主 App 里填服务器地址和令牌\n\n"
-                             + "\(groupOK)\n"
-                             + "读到的地址数：\(SBStore.candidates.count)\n"
-                             + "令牌长度：\(SBStore.token.count)\n\n"
-                             + "若主 App 已填仍显示此提示，\n"
-                             + "说明两个进程读的不是同一份文件。\n\n"
-                             + "查找路径：\n\(paths)")
-            return
+        if SBStore.ready {
+            configBox.isHidden = true
+            statusLabel.text = "正在读取文件…"
+            readSharedFile()
+        } else {
+            // 读不到主 App 的配置 → 当场填
+            showInlineConfig()
         }
-
-        statusLabel.text = "正在读取文件…"
-        readSharedFile()
     }
 
-    // MARK: - UI
+    // MARK: - UI 搭建
 
     private func setupUI() {
         view.backgroundColor = .systemBackground
 
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(scroll)
+
+        stack.axis = .vertical
+        stack.spacing = 12
+        stack.alignment = .fill
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(stack)
+
         iconView.image = UIImage(systemName: "arrow.up.circle.fill")
         iconView.tintColor = .systemBlue
         iconView.contentMode = .scaleAspectFit
-        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.heightAnchor.constraint(equalToConstant: 60).isActive = true
 
         titleLabel.text = "传到 ShareBridge"
         titleLabel.font = .systemFont(ofSize: 22, weight: .bold)
         titleLabel.textAlignment = .center
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
         statusLabel.font = .systemFont(ofSize: 16, weight: .medium)
         statusLabel.textAlignment = .center
         statusLabel.numberOfLines = 0
-        statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        detailLabel.font = .systemFont(ofSize: 13)
+        detailLabel.font = .systemFont(ofSize: 12)
         detailLabel.textColor = .secondaryLabel
         detailLabel.textAlignment = .center
         detailLabel.numberOfLines = 0
-        detailLabel.translatesAutoresizingMaskIntoConstraints = false
 
         progressBar.progress = 0
         progressBar.isHidden = true
-        progressBar.translatesAutoresizingMaskIntoConstraints = false
 
         closeButton.setTitle("关闭", for: .normal)
         closeButton.titleLabel?.font = .systemFont(ofSize: 17, weight: .medium)
         closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
-        closeButton.translatesAutoresizingMaskIntoConstraints = false
 
-        [iconView, titleLabel, statusLabel, detailLabel, progressBar, closeButton]
-            .forEach { view.addSubview($0) }
+        configBox = buildConfigBox()
+
+        [iconView, titleLabel, statusLabel, progressBar, configBox, detailLabel, closeButton]
+            .forEach { stack.addArrangedSubview($0) }
 
         NSLayoutConstraint.activate([
-            iconView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 36),
-            iconView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            iconView.widthAnchor.constraint(equalToConstant: 64),
-            iconView.heightAnchor.constraint(equalToConstant: 64),
+            scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
 
-            titleLabel.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 14),
-            titleLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
-            titleLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
-
-            statusLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 20),
-            statusLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
-            statusLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
-
-            progressBar.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 16),
-            progressBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 48),
-            progressBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -48),
-
-            detailLabel.topAnchor.constraint(equalTo: progressBar.bottomAnchor, constant: 14),
-            detailLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
-            detailLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
-
-            closeButton.topAnchor.constraint(equalTo: detailLabel.bottomAnchor, constant: 28),
-            closeButton.centerXAnchor.constraint(equalTo: view.centerXAnchor)
+            stack.topAnchor.constraint(equalTo: scroll.topAnchor, constant: 24),
+            stack.leadingAnchor.constraint(equalTo: scroll.leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(equalTo: scroll.trailingAnchor, constant: -24),
+            stack.bottomAnchor.constraint(equalTo: scroll.bottomAnchor, constant: -24),
+            stack.widthAnchor.constraint(equalTo: scroll.widthAnchor, constant: -48)
         ])
     }
+
+    private func buildConfigBox() -> UIStackView {
+        let box = UIStackView()
+        box.axis = .vertical
+        box.spacing = 8
+
+        let hint = UILabel()
+        hint.text = "先告诉 App 服务器在哪（只需填一次）"
+        hint.font = .systemFont(ofSize: 13, weight: .semibold)
+        hint.textAlignment = .center
+        hint.numberOfLines = 0
+
+        configure(lanField, placeholder: "局域网地址  例如 192.168.1.10:8737")
+        configure(wanField, placeholder: "公网地址（可选）")
+        configure(tokenField, placeholder: "访问令牌")
+
+        saveButton.setTitle("保存并上传", for: .normal)
+        saveButton.titleLabel?.font = .systemFont(ofSize: 17, weight: .semibold)
+        saveButton.addTarget(self, action: #selector(saveAndUpload), for: .touchUpInside)
+
+        box.addArrangedSubview(hint)
+        box.addArrangedSubview(lanField)
+        box.addArrangedSubview(wanField)
+        box.addArrangedSubview(tokenField)
+        box.addArrangedSubview(saveButton)
+        return box
+    }
+
+    private func configure(_ field: UITextField, placeholder: String) {
+        field.placeholder = placeholder
+        field.borderStyle = .roundedRect
+        field.autocapitalizationType = .none
+        field.autocorrectionType = .no
+        field.keyboardType = .URL
+        field.font = .systemFont(ofSize: 15)
+        field.heightAnchor.constraint(equalToConstant: 38).isActive = true
+    }
+
+    // MARK: - 内嵌配置模式
+
+    private func showInlineConfig() {
+        statusLabel.text = "还没配置"
+        statusLabel.textColor = .systemRed
+        configBox.isHidden = false
+        detailLabel.text = "读不到主 App 的配置，请在这里直接填。\n"
+            + "（TrollStore 环境下 App Group 可能不生效）"
+    }
+
+    @objc private func saveAndUpload() {
+        view.endEditing(true)
+        let lan = lanField.text ?? ""
+        let wan = wanField.text ?? ""
+        let token = tokenField.text ?? ""
+
+        guard !token.isEmpty, !(lan.isEmpty && wan.isEmpty) else {
+            detailLabel.text = "地址和令牌都要填"
+            return
+        }
+
+        SBStore.saveManually(lan: lan, wan: wan, token: token)
+        candidates = SBStore.candidates
+
+        guard SBStore.ready else {
+            detailLabel.text = "保存失败，检查地址格式"
+            return
+        }
+
+        configBox.isHidden = true
+        statusLabel.text = "正在读取文件…"
+        statusLabel.textColor = .label
+        readSharedFile()
+    }
+
+    // MARK: - 结果展示
 
     private func showResult(ok: Bool, title: String, detail: String) {
         DispatchQueue.main.async {
@@ -131,6 +196,11 @@ class ShareViewController: UIViewController {
             self.iconView.tintColor = ok ? .systemGreen : .systemOrange
             self.detailLabel.text = detail
             self.progressBar.isHidden = true
+
+            // 失败且是配置问题 → 允许当场重填
+            if !ok && !SBStore.ready {
+                self.configBox.isHidden = false
+            }
         }
     }
 
@@ -147,7 +217,6 @@ class ShareViewController: UIViewController {
             return
         }
 
-        // 图片/视频优先，确保拿到真实文件而不是转码数据
         let order: [UTType] = [.image, .movie, .fileURL, .pdf, .audio, .data]
         guard let type = order.first(where: { provider.hasItemConformingToTypeIdentifier($0.identifier) }) else {
             showResult(ok: false, title: "不支持的类型", detail: "无法识别这个文件")
@@ -162,7 +231,6 @@ class ShareViewController: UIViewController {
                 return
             }
 
-            // 回调返回后临时文件会被删除，必须立刻复制
             let name = self.safeName(url.lastPathComponent)
             let staged = FileManager.default.temporaryDirectory
                 .appendingPathComponent("sb-\(UUID().uuidString)-\(name)")
@@ -232,7 +300,6 @@ class ShareViewController: UIViewController {
             guard let self else { return }
 
             if let e = err as NSError? {
-                // 网络层失败 → 换下一个地址
                 if e.domain == NSURLErrorDomain, self.attemptIndex < self.candidates.count {
                     DispatchQueue.main.async {
                         self.detailLabel.text = "\(isLan ? "局域网" : "公网")不通，换地址重试…"

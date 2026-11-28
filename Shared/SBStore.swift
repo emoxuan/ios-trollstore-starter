@@ -36,7 +36,7 @@ enum SBStore {
         }
         // 无沙盒时的共享位置
         list.append(URL(fileURLWithPath: "/var/mobile/Library/Preferences/\(fileName)"))
-        // 兜底：临时目录
+        // 各进程自己的临时目录（最后兜底）
         list.append(FileManager.default.temporaryDirectory.appendingPathComponent(fileName))
         return list
     }
@@ -56,14 +56,14 @@ enum SBStore {
     // MARK: - 读
 
     private static func read() -> Payload {
-        // 1) UserDefaults
+        // 1) App Group 的 UserDefaults
         if let d = UserDefaults(suiteName: appGroup) {
             let p = Payload(lan: d.string(forKey: kLan),
                             wan: d.string(forKey: kWan),
                             token: d.string(forKey: kToken))
             if !p.isEmpty { return p }
         }
-        // 2) 文件
+        // 2) App Group / 共享路径文件
         for url in candidatePaths {
             if let data = try? Data(contentsOf: url),
                let p = try? JSONDecoder().decode(Payload.self, from: data),
@@ -71,22 +71,54 @@ enum SBStore {
                 return p
             }
         }
+        // 3) 本进程自己的 UserDefaults
+        //
+        // 这一层是 App Group 失效时的保险：扩展可以自己存一份，
+        // 这样即使主 App 写的读不到，用户在扩展里填一次也能用。
+        let std = UserDefaults.standard
+        let p = Payload(lan: std.string(forKey: kLan),
+                        wan: std.string(forKey: kWan),
+                        token: std.string(forKey: kToken))
+        if !p.isEmpty { return p }
+
         return Payload()
     }
 
     // MARK: - 写
 
-    private static func write(_ p: Payload) {
+    /// 返回写入过程中遇到的错误描述（为空表示全部成功）
+    @discardableResult
+    private static func write(_ p: Payload) -> [String] {
+        var errors: [String] = []
+
         if let d = UserDefaults(suiteName: appGroup) {
             d.set(p.lan, forKey: kLan)
             d.set(p.wan, forKey: kWan)
             d.set(p.token, forKey: kToken)
             d.synchronize()
+        } else {
+            errors.append("App Group UserDefaults 不可用")
         }
-        guard let data = try? JSONEncoder().encode(p) else { return }
+
+        // 本进程自己的 UserDefaults 也写一份
+        let std = UserDefaults.standard
+        std.set(p.lan, forKey: kLan)
+        std.set(p.wan, forKey: kWan)
+        std.set(p.token, forKey: kToken)
+        std.synchronize()
+
+        guard let data = try? JSONEncoder().encode(p) else {
+            errors.append("编码失败")
+            return errors
+        }
         for url in candidatePaths {
-            try? data.write(to: url, options: .atomic)
+            do {
+                try data.write(to: url, options: .atomic)
+            } catch {
+                errors.append("\(url.path): \(error.localizedDescription)")
+            }
         }
+        return errors
     }
 
     // MARK: - 局域网
@@ -171,6 +203,43 @@ enum SBStore {
         if candidates.isEmpty { return "请填写至少一个服务器地址" }
         if token.isEmpty { return "请填写访问令牌" }
         return nil
+    }
+
+    // MARK: - 诊断
+
+    /// 给扩展用的诊断信息：每条路径是否可读、大小多少
+    static func diagnostics() -> String {
+        var lines: [String] = []
+        lines.append("App Group: \(appGroupAvailable ? "可用" : "不可用")")
+        lines.append("地址数: \(candidates.count)，令牌长度: \(token.count)")
+
+        let std = UserDefaults.standard
+        let stdToken = std.string(forKey: kToken) ?? ""
+        lines.append("本进程 UserDefaults 令牌长度: \(stdToken.count)")
+
+        for url in candidatePaths {
+            let exists = FileManager.default.fileExists(atPath: url.path)
+            var size = "-"
+            if exists,
+               let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+               let n = attrs[.size] as? NSNumber {
+                size = "\(n.intValue) B"
+            }
+            let readable = (try? Data(contentsOf: url)) != nil
+            lines.append("\(exists ? "有" : "无")/\(readable ? "可读" : "不可读") \(size)  \(url.path)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// 让扩展能够自己写入一份（App Group 读不到时的自救手段）
+    @discardableResult
+    static func saveManually(lan: String, wan: String, token: String) -> Bool {
+        var p = read()
+        if !lan.isEmpty { p.lan = normalizeURL(lan) }
+        if !wan.isEmpty { p.wan = normalizeURL(wan) }
+        if !token.isEmpty { p.token = token.trimmingCharacters(in: .whitespacesAndNewlines) }
+        write(p)
+        return true
     }
 
     // MARK: - URL 规范化
