@@ -175,12 +175,18 @@ enum SBStore {
 
     // MARK: - URL 规范化
 
-    /// 把用户随手输入的内容整理成可用 URL
+    /// 把用户输入整理成可用 URL
+    ///
+    /// 协议头的处理规则（这也是唯一合理的做法：请求必须有 scheme）：
+    ///   用户显式写了 http:// 或 https:// → 尊重用户的选择
+    ///   没写，且像局域网地址（IP/localhost/.local）→ 补 http://
+    ///   没写，且是公网域名 → 补 https://（公网几乎都是 HTTPS）
     ///
     ///   "192.168.1.10:8737"          → http://192.168.1.10:8737
     ///   "http://192.168.1.10:8737/"  → http://192.168.1.10:8737
     ///   "  HTTPS://a.com/x/  "       → https://a.com/x
-    ///   "a.com"                      → http://a.com
+    ///   "bridge.example.com"         → https://bridge.example.com
+    ///   "a.com"                      → https://a.com
     static func normalizeURL(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return "" }
@@ -189,14 +195,31 @@ enum SBStore {
         s = s.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`"))
 
         let lower = s.lowercased()
-        var scheme = "http://"
+
+        // 显式协议：原样保留
         if lower.hasPrefix("https://") {
-            scheme = "https://"
+            return finish(s, scheme: "https://")
+        }
+        if lower.hasPrefix("http://") {
+            return finish(s, scheme: "http://")
+        }
+        // 协议相对写法 //host/path，按 https 处理
+        if lower.hasPrefix("//") {
+            return finish(String(s.dropFirst(2)), scheme: "https://")
+        }
+
+        // 没写协议：按地址形态推断
+        let scheme = looksLikeLAN(s) ? "http://" : "https://"
+        return finish(s, scheme: scheme)
+    }
+
+    /// 规范化尾部：去掉多余斜杠与空白，拼上协议头
+    private static func finish(_ host: String, scheme: String) -> String {
+        var s = host
+        if scheme == "https://", s.lowercased().hasPrefix("https://") {
             s = String(s.dropFirst("https://".count))
-        } else if lower.hasPrefix("http://") {
+        } else if scheme == "http://", s.lowercased().hasPrefix("http://") {
             s = String(s.dropFirst("http://".count))
-        } else if lower.hasPrefix("//") {
-            s = String(s.dropFirst(2))
         }
 
         while s.hasSuffix("/") { s.removeLast() }
@@ -205,9 +228,30 @@ enum SBStore {
 
         while s.contains("//") { s = s.replacingOccurrences(of: "//", with: "/") }
 
-        // 含空格视为无效
         if s.contains(" ") { return "" }
 
         return scheme + s
+    }
+
+    /// 判断是否像局域网地址：IPv4 字面量、localhost、.local 结尾
+    static func looksLikeLAN(_ host: String) -> Bool {
+        var h = host.lowercased()
+        for prefix in ["http://", "https://", "//"] where h.hasPrefix(prefix) {
+            h = String(h.dropFirst(prefix.count))
+        }
+        // 去掉端口与路径
+        if let slash = h.firstIndex(of: "/") { h = String(h[..<slash]) }
+        if let colon = h.firstIndex(of: ":") { h = String(h[..<colon]) }
+        guard !h.isEmpty else { return false }
+
+        if h == "localhost" { return true }
+        if h.hasSuffix(".local") { return true }
+
+        let parts = h.split(separator: ".")
+        if parts.count == 4,
+           parts.allSatisfy({ Int($0).map { n in n >= 0 && n <= 255 } ?? false }) {
+            return true
+        }
+        return false
     }
 }
