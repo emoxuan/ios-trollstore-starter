@@ -21,6 +21,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# 发布 Release 需要写权限；默认的 GITHUB_TOKEN 只有只读
+permissions:
+  contents: write
+
 jobs:
   build-ipa:
     runs-on: macos-26           # arm64 标准 runner，公开仓库免费不限分钟
@@ -216,3 +220,25 @@ jobs:
           path: ${{ runner.temp }}/${{ env.IPA_NAME }}
           if-no-files-found: error
           retention-days: 7
+
+      # Artifact 只有登录网页版才能下载，手机 App 里看不到。
+      # 发布到 Release：任何人都能直接点链接下载，手机浏览器也能装。
+      - name: 发布到 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.ARTIFACT_NAME }}
+          name: ${{ env.ARTIFACT_NAME }}
+          body: |
+            未签名 IPA，用 TrollStore 安装。
+
+            - 版本：${{ env.ARTIFACT_NAME }}
+            - 提交：${{ github.sha }}
+            - 构建时间：${{ github.event.repository.updated_at }}
+
+            **安装前请先卸载旧版本**，覆盖安装可能导致分享扩展不生效。
+          files: ${{ runner.temp }}/${{ env.IPA_NAME }}
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

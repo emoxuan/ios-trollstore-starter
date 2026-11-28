@@ -31,7 +31,7 @@
 | 公网地址（可选） | 你的隧道域名 | 电脑端配置里的 domain |
 | 访问令牌 | 一串随机字符 | 电脑端界面点「复制令牌」 |
 
-局域网地址**不用写 `http://`**，填 `192.168.x.x:8737` 这种形式即可，保存时会自动补全。
+地址**不用写 `http://`**：填 `192.168.x.x:8737` 这种形式即可，保存时会自动补全并实时提示。
 
 填完点 **保存配置**。
 
@@ -62,6 +62,8 @@
 **方式 B：任意 App 分享**
 照片 App → 选图 → 分享 → 左右滑动找 **传到ShareBridge** → 点它。
 
+> **首次用扩展需要填一次配置**：TrollStore 环境下 App Group 可能不生效，扩展读不到主 App 的配置时会显示输入框。把同样的三项填进去，点「保存并上传」即可，之后不用再填。
+
 ---
 
 ## 三、安全设计
@@ -79,27 +81,39 @@
 
 ---
 
-## 四、构建
+## 四、构建与下载
 
-推送即触发（需要改到 `Sources/`、`ShareExtension/`、`Shared/` 或 `project.yml`）。
+推送即触发（需要改到 `Sources/`、`Shared/`、`ShareExtension/`、`Entitlements/` 或 `project.yml`）。
 
 **不需要配置任何 Secrets。**
 
-构建流程含三道检查，任一失败会报错退出：
+构建流程含以下检查，任一失败会报错退出：
 
 | 步骤 | 检查 |
 | --- | --- |
 | 生成 Xcode 工程 | 确认 `Info.plist` 里**不含** `SBToken` 字段 |
+| 注入 entitlements | 用 `ldid` 把 App Group 写进二进制，并校验写入成功 |
 | 检查扩展是否嵌入 | `ShareBridge.app/PlugIns/*.appex` 必须存在 |
 | 打包成 IPA | IPA 里必须含 `.appex` |
+
+### 下载方式
+
+构建成功后会**自动发布到 Releases**：
+
+**https://github.com/emoxuan/ios-trollstore-starter/releases**
+
+直接在手机上点开，选最新版本，点 `.ipa` 文件即可下载，然后「用 TrollStore 打开」。
+
+> Actions 里的 Artifacts 需要登录网页版才能下载，**手机 GitHub App 看不到**，所以每次都同时发一份到 Releases。
 
 ### 产物命名
 
 ```
-ShareBridge-v2.0.0-b1-<短提交号>.ipa
+ShareBridge-v2.0.3-b1-f4eea62.ipa
+           └版本┘ └构建┘ └短提交┘
 ```
 
-Artifact 名与 IPA 文件名一致。改版本号：编辑 `project.yml` 的 `MARKETING_VERSION`。
+改版本号：编辑 `project.yml` 的 `MARKETING_VERSION` 与 `CFBundleShortVersionString`。
 
 ---
 
