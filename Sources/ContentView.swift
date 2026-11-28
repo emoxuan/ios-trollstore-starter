@@ -36,6 +36,7 @@ struct ContentView: View {
     @State private var loadingRemote = false
     @State private var remoteError = ""
     @State private var previewItem: PreviewItem?
+    @State private var pendingDelete: SBUploader.RemoteFile?
     @State private var showDiagnostics = false
 
     @FocusState private var focused: Field?
@@ -101,7 +102,19 @@ struct ContentView: View {
                 DiagnosticsView(text: SBUploader.shared.diagnosticText())
             }
             .sheet(item: $previewItem) { item in
-                QuickLookView(url: item.url)
+                FilePreviewSheet(item: item)
+            }
+            .alert("确认删除？", isPresented: Binding(
+                get: { pendingDelete != nil },
+                set: { if !$0 { pendingDelete = nil } }
+            ), presenting: pendingDelete) { item in
+                Button("删除", role: .destructive) {
+                    confirmDelete(item)
+                    pendingDelete = nil
+                }
+                Button("取消", role: .cancel) { pendingDelete = nil }
+            } message: { item in
+                Text("「\(item.name)」会从电脑上一并删除，无法恢复。")
             }
         }
     }
@@ -339,8 +352,11 @@ struct ContentView: View {
 
     /// 查看：先把文件下到本地再交给 QuickLook
     ///
-    /// QLPreviewController 直接喂远程 URL 不稳定（尤其大文件、非公开链接），
-    /// 所以先下到临时目录，再本地预览。
+    /// 两个关键点：
+    ///   1. downloadTask 给的临时文件在回调结束后就没了，必须在回调【内部】
+    ///      完成复制；dispatch 到主线程再搬会失败（就是那个
+    ///      "CFNetworkDownload_*.tmp couldn't be moved" 错误）。
+    ///   2. 文件名里可能有特殊字符，落盘前要清洗。
     private func openRemote(_ f: SBUploader.RemoteFile) {
         guard let base = SBStore.candidates.first,
               let url = SBUploader.shared.fileURL(id: f.id, via: base) else {
@@ -354,34 +370,57 @@ struct ContentView: View {
         req.setValue(SBStore.token, forHTTPHeaderField: "X-Token")
 
         URLSession.shared.downloadTask(with: req) { tmp, resp, err in
-            DispatchQueue.main.async {
-                if let err {
+            // ⚠️ 必须在这个回调里完成复制，不能 dispatch 到主线程
+            if let err {
+                DispatchQueue.main.async {
                     self.statusText = "下载失败：\(err.localizedDescription)"
+                }
+                return
+            }
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200, let tmp else {
+                let hint = code == 401 ? "令牌无效" : "HTTP \(code)"
+                DispatchQueue.main.async { self.statusText = "下载失败：\(hint)" }
+                return
+            }
+
+            let cleanName = f.name
+                .components(separatedBy: CharacterSet(charactersIn: "/\\:*?\"<>|\u{0}"))
+                .joined(separator: "_")
+            let dest = FileManager.default.temporaryDirectory
+                .appendingPathComponent("view-\(UUID().uuidString)-\(cleanName)")
+
+            let saved: URL?
+            do {
+                try FileManager.default.moveItem(at: tmp, to: dest)
+                saved = dest
+            } catch {
+                // move 失败时退一步用 copy（跨卷时会这样）
+                if (try? FileManager.default.copyItem(at: tmp, to: dest)) != nil {
+                    saved = dest
+                } else {
+                    DispatchQueue.main.async {
+                        self.statusText = "保存失败：\(error.localizedDescription)"
+                    }
                     return
                 }
-                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                guard code == 200, let tmp else {
-                    let hint = code == 401 ? "令牌无效" : "HTTP \(code)"
-                    self.statusText = "下载失败：\(hint)"
-                    return
-                }
-                let dest = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("view-\(UUID().uuidString)-\(f.name)")
-                do {
-                    try FileManager.default.moveItem(at: tmp, to: dest)
-                    self.statusText = ""
-                    self.previewItem = PreviewItem(url: dest, name: f.name)
-                } catch {
-                    self.statusText = "保存失败：\(error.localizedDescription)"
-                }
+            }
+
+            guard let saved else { return }
+            DispatchQueue.main.async {
+                self.statusText = ""
+                self.previewItem = PreviewItem(url: saved, name: f.name)
             }
         }.resume()
     }
 
     private func deleteRemote(_ f: SBUploader.RemoteFile) {
-        let bases = SBStore.candidates
-        guard let base = bases.first else { return }
+        // 删除前确认：会连电脑上的文件一起删，不可恢复
+        pendingDelete = f
+    }
 
+    private func confirmDelete(_ f: SBUploader.RemoteFile) {
+        guard let base = SBStore.candidates.first else { return }
         SBUploader.shared.delete(id: f.id, removeFile: true, via: base) { result in
             DispatchQueue.main.async {
                 switch result {
@@ -573,7 +612,57 @@ struct PreviewItem: Identifiable {
     let name: String
 }
 
-struct QuickLookView: UIViewControllerRepresentable {
+/// 文件预览面板
+///
+/// 不用 QLPreviewController 直接当 sheet：
+///   1. 它在 Form 里弹 sheet 时经常退不出去（没有自己的关闭按钮）
+///   2. 换成原生的 NavigationStack + 明确的关闭按钮，行为可控
+///
+/// 图片用 SwiftUI 直接显示，其他类型用 QuickLook 但包在 NavigationStack 里。
+struct FilePreviewSheet: View {
+    let item: PreviewItem
+    @Environment(\.dismiss) private var dismiss
+
+    private var isImage: Bool {
+        ["jpg", "jpeg", "png", "heic", "gif", "webp"]
+            .contains((item.name as NSString).pathExtension.lowercased())
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if isImage, let ui = UIImage(contentsOfFile: item.url.path) {
+                    ScrollView([.horizontal, .vertical]) {
+                        Image(uiImage: ui)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: .infinity)
+                    }
+                    .background(Color(.systemBackground))
+                } else {
+                    EmbeddedQuickLook(url: item.url)
+                        .ignoresSafeArea(edges: .bottom)
+                }
+            }
+            .navigationTitle(item.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关闭") { dismiss() }
+                        .bold()
+                }
+                ToolbarItem(placement: .cancellationAction) {
+                    ShareLink(item: item.url) {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 把 QLPreviewController 包一层，确保它有自己的关闭能力（外层 NavigationStack 提供）
+struct EmbeddedQuickLook: UIViewControllerRepresentable {
     let url: URL
 
     func makeUIViewController(context: Context) -> QLPreviewController {
@@ -586,14 +675,12 @@ struct QuickLookView: UIViewControllerRepresentable {
 
     final class Coordinator: NSObject, QLPreviewControllerDataSource {
         let url: URL
-        let item: PreviewURLItem
-        init(url: URL) {
-            self.url = url
-            self.item = PreviewURLItem(url: url)
-        }
+        init(url: URL) { self.url = url }
         func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
         func previewController(_ controller: QLPreviewController,
-                               previewItemAt index: Int) -> QLPreviewItem { item }
+                               previewItemAt index: Int) -> QLPreviewItem {
+            PreviewURLItem(url: url)
+        }
     }
 }
 
