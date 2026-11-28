@@ -1,15 +1,16 @@
 import SwiftUI
 import UIKit
+import QuickLook
 import PhotosUI
 import UniformTypeIdentifiers
 
 struct ContentView: View {
-    // 可编辑输入
+    // 配置输入
     @State private var lanInput = ""
     @State private var wanInput = ""
     @State private var tokenInput = ""
 
-    // 已保存的（驱动 UI 状态）
+    // 已保存
     @State private var savedLan = ""
     @State private var savedWan = ""
     @State private var savedToken = ""
@@ -29,16 +30,19 @@ struct ContentView: View {
     @State private var uploading = false
     @State private var progress: Double = 0
     @State private var statusText = ""
-    @State private var records: [SBUploader.Record] = []
 
-    // 键盘焦点，用于主动收起
+    // 已收文件（服务端）
+    @State private var remoteFiles: [SBUploader.RemoteFile] = []
+    @State private var loadingRemote = false
+    @State private var remoteError = ""
+    @State private var previewItem: PreviewItem?
+    @State private var showDiagnostics = false
+
     @FocusState private var focused: Field?
-
     enum Field: Hashable { case lan, wan, token }
 
-    private var ready: Bool {
-        !savedToken.isEmpty && (!savedLan.isEmpty || !savedWan.isEmpty)
-    }
+    private var ready: Bool { !savedToken.isEmpty && (!savedLan.isEmpty || !savedWan.isEmpty) }
+    private var activeBase: String { savedLan.isEmpty ? savedWan : savedLan }
 
     var body: some View {
         NavigationStack {
@@ -49,24 +53,38 @@ struct ContentView: View {
                     pickSection
                     if !pickedFiles.isEmpty { pendingSection }
                     if uploading || !statusText.isEmpty { uploadStatusSection }
-                    recordsSection
+                    remoteSection
                 }
             }
             .navigationTitle("ShareBridge")
             .scrollDismissesKeyboard(.interactively)
             .toolbar {
-                if !pickedFiles.isEmpty && !uploading {
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        Button("上传", action: startUpload).bold()
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Menu {
+                        Button {
+                            focused = nil
+                            Task { await refreshRemote() }
+                        } label: {
+                            Label("刷新已收文件", systemImage: "arrow.clockwise")
+                        }
+                        Button {
+                            showDiagnostics = true
+                        } label: {
+                            Label("诊断信息", systemImage: "stethoscope")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
                     }
                 }
-                // 键盘弹出时给一个明确的收起按钮
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button("收起键盘") { focused = nil }
                 }
             }
             .onAppear(perform: reloadConfig)
+            .task {
+                if ready { await refreshRemote() }
+            }
             .onChange(of: photoItems) { items in
                 guard !items.isEmpty else { return }
                 loadPhotos(items)
@@ -79,58 +97,27 @@ struct ContentView: View {
             .sheet(isPresented: $showCamera) {
                 CameraPicker { img in saveTempImage(img) }
             }
+            .sheet(isPresented: $showDiagnostics) {
+                DiagnosticsView(text: SBUploader.shared.diagnosticText())
+            }
+            .sheet(item: $previewItem) { item in
+                QuickLookView(url: item.url)
+            }
         }
     }
 
-    // MARK: - 配置区
+    // MARK: - 配置
 
     private var configSection: some View {
         Section {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("局域网地址").font(.caption).foregroundStyle(.secondary)
-                TextField("192.168.1.100:8737", text: $lanInput)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                    .focused($focused, equals: .lan)
-                    .submitLabel(.done)
-                    .onSubmit { focused = nil }
-                if !lanInput.isEmpty, let fixed = previewURL(lanInput) {
-                    if fixed != lanInput.trimmingCharacters(in: .whitespaces) {
-                        Text("将保存为 \(fixed)")
-                            .font(.caption2)
-                            .foregroundStyle(.blue)
-                    }
-                }
-            }
+            labeledField("局域网地址", text: $lanInput,
+                         placeholder: "192.168.1.100:8737", field: .lan)
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text("公网地址（可选）").font(.caption).foregroundStyle(.secondary)
-                TextField("https://你的域名", text: $wanInput)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                    .focused($focused, equals: .wan)
-                    .submitLabel(.done)
-                    .onSubmit { focused = nil }
-                if !wanInput.isEmpty, let fixed = previewURL(wanInput) {
-                    if fixed != wanInput.trimmingCharacters(in: .whitespaces) {
-                        Text("将保存为 \(fixed)")
-                            .font(.caption2)
-                            .foregroundStyle(.blue)
-                    }
-                }
-            }
+            labeledField("公网地址（可选）", text: $wanInput,
+                         placeholder: "https://你的域名", field: .wan)
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text("访问令牌").font(.caption).foregroundStyle(.secondary)
-                TextField("在电脑端 ShareBridge 界面复制", text: $tokenInput)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .focused($focused, equals: .token)
-                    .submitLabel(.done)
-                    .onSubmit { focused = nil }
-            }
+            labeledField("访问令牌", text: $tokenInput,
+                         placeholder: "在电脑端 ShareBridge 界面复制", field: .token)
 
             Button {
                 focused = nil
@@ -141,14 +128,13 @@ struct ContentView: View {
                     Text("保存配置")
                 }
             }
-            .buttonStyle(.borderless)          // Form 里必须显式给样式，否则点击区域异常
-            .contentShape(Rectangle())          // 扩大命中区域
+            .buttonStyle(.borderless)
+            .contentShape(Rectangle())
 
-            // 提示基于「当前输入」而不是已保存的，避免填了还提示未填
-            let hasAddrNow = !lanInput.isEmpty || !wanInput.isEmpty
-            let hasTokenNow = !tokenInput.isEmpty
-            if !(hasAddrNow && hasTokenNow) {
-                Text(hasAddrNow ? "还差令牌" : (hasTokenNow ? "还差服务器地址" : "请填写服务器地址和令牌"))
+            let hasAddr = !lanInput.isEmpty || !wanInput.isEmpty
+            let hasToken = !tokenInput.isEmpty
+            if !(hasAddr && hasToken) {
+                Text(hasAddr ? "还差令牌" : (hasToken ? "还差服务器地址" : "请填写服务器地址和令牌"))
                     .font(.footnote)
                     .foregroundStyle(.orange)
             }
@@ -158,14 +144,34 @@ struct ContentView: View {
                 Button("清除令牌", role: .destructive) {
                     SBStore.clearToken()
                     reloadConfig()
-                    tokenInput = ""
                     statusText = "令牌已清除"
                 }
             }
         } header: {
             Text("第 1 步：填服务器信息")
         } footer: {
-            Text("地址和令牌只存在本机，不打包进安装包。\n协议头可写可不写：局域网地址自动补 http://，公网域名自动补 https://。写了就按你写的来。")
+            Text("地址和令牌只存在本机，不打包进安装包。\n协议头可写可不写：局域网地址自动补 http://，公网域名自动补 https://。")
+        }
+    }
+
+    private func labeledField(_ title: String, text: Binding<String>,
+                              placeholder: String, field: Field) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            TextField(placeholder, text: text)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+                .focused($focused, equals: field)
+                .submitLabel(.done)
+                .onSubmit { focused = nil }
+            let raw = text.wrappedValue
+            if !raw.isEmpty, let fixed = normalized(raw),
+               fixed != raw.trimmingCharacters(in: .whitespaces) {
+                Text("将保存为 \(fixed)")
+                    .font(.caption2)
+                    .foregroundStyle(.blue)
+            }
         }
     }
 
@@ -188,10 +194,8 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 选择
-
     private var pickSection: some View {
-        Section("第 3 步：选择内容") {
+        Section("第 3 步：上传") {
             Button { focused = nil; showFilePicker = true } label: {
                 Label("从「文件」选择", systemImage: "folder")
             }
@@ -203,6 +207,13 @@ struct ContentView: View {
                 Label("拍照", systemImage: "camera")
             }
             .disabled(!UIImagePickerController.isSourceTypeAvailable(.camera))
+
+            if !pickedFiles.isEmpty && !uploading {
+                Button("上传 \(pickedFiles.count) 个文件（\(byteText(pickedFiles.reduce(0) { $0 + $1.bytes }))）") {
+                    startUpload()
+                }
+                .bold()
+            }
         }
     }
 
@@ -216,12 +227,14 @@ struct ContentView: View {
                         Text(byteText(f.bytes)).font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button {
-                        pickedFiles.removeAll { $0.id == f.id }
-                    } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    if !uploading {
+                        Button {
+                            pickedFiles.removeAll { $0.id == f.id }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
             if !uploading {
@@ -230,12 +243,12 @@ struct ContentView: View {
                 }
             }
         } header: {
-            Text("待上传（\(pickedFiles.count) 个，共 \(byteText(pickedFiles.reduce(0) { $0 + $1.bytes }))）")
+            Text("待上传")
         }
     }
 
     private var uploadStatusSection: some View {
-        Section("上传") {
+        Section("上传进度") {
             if uploading {
                 ProgressView(value: progress) { Text(statusText).font(.footnote) }
             } else {
@@ -244,35 +257,150 @@ struct ContentView: View {
         }
     }
 
-    private var recordsSection: some View {
+    // MARK: - 已收文件
+
+    private var remoteSection: some View {
         Section {
-            if records.isEmpty {
-                Text("还没有上传记录").foregroundStyle(.secondary).font(.footnote)
+            if loadingRemote {
+                HStack { ProgressView(); Text("读取中…").font(.footnote) }
+            } else if !remoteError.isEmpty {
+                Text(remoteError).font(.footnote).foregroundStyle(.red)
+            } else if remoteFiles.isEmpty {
+                Text("电脑上还没有收到的文件").font(.footnote).foregroundStyle(.secondary)
             } else {
-                ForEach(records) { r in
+                ForEach(remoteFiles) { f in
                     HStack {
-                        Image(systemName: r.success ? "checkmark.circle.fill" : "xmark.circle.fill")
-                            .foregroundStyle(r.success ? .green : .red)
+                        Image(systemName: iconFor(f.name))
+                            .foregroundStyle(f.exists ? .blue : .gray)
+                            .frame(width: 22)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(r.name).font(.subheadline).lineLimit(1)
-                            Text("\(byteText(r.bytes)) · \(r.viaLan ? "局域网" : "公网") · \(timeText(r.date))")
-                                .font(.caption).foregroundStyle(.secondary)
+                            Text(f.name).font(.subheadline).lineLimit(1)
+                            Text("\(byteText(f.size)) · \(f.time)"
+                                 + (f.exists ? "" : " · 已移走"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
+                        Spacer()
+                        if f.exists {
+                            Button {
+                                openRemote(f)
+                            } label: {
+                                Image(systemName: "eye")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        Button(role: .destructive) {
+                            deleteRemote(f)
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
                     }
                 }
-                Button(role: .destructive) {
-                    SBUploader.shared.clearRecords()
-                    records = []
-                } label: {
-                    Label("清空记录", systemImage: "trash")
-                }
             }
+
+            Button {
+                Task { await refreshRemote() }
+            } label: {
+                Label("刷新", systemImage: "arrow.clockwise")
+            }
+            .disabled(loadingRemote)
         } header: {
-            Text("最近上传")
+            Text("电脑上的文件（\(remoteFiles.count)）")
+        } footer: {
+            Text("点眼睛图标在手机上预览或下载；点垃圾桶会连电脑上的文件一起删除。")
         }
     }
 
-    // MARK: - 配置
+    @MainActor
+    private func refreshRemote() async {
+        guard ready else { return }
+        loadingRemote = true
+        remoteError = ""
+        let bases = SBStore.candidates
+        var lastError = ""
+
+        for base in bases {
+            let result: Result<[SBUploader.RemoteFile], Error> = await withCheckedContinuation { cont in
+                SBUploader.shared.listFiles(via: base) { cont.resume(returning: $0) }
+            }
+            switch result {
+            case .success(let list):
+                remoteFiles = list
+                loadingRemote = false
+                return
+            case .failure(let e):
+                lastError = e.localizedDescription
+            }
+        }
+        remoteError = lastError.isEmpty ? "读取失败" : lastError
+        loadingRemote = false
+    }
+
+    /// 查看：先把文件下到本地再交给 QuickLook
+    ///
+    /// QLPreviewController 直接喂远程 URL 不稳定（尤其大文件、非公开链接），
+    /// 所以先下到临时目录，再本地预览。
+    private func openRemote(_ f: SBUploader.RemoteFile) {
+        guard let base = SBStore.candidates.first,
+              let url = SBUploader.shared.fileURL(id: f.id, via: base) else {
+            statusText = "无法生成下载链接"
+            return
+        }
+
+        statusText = "正在下载 \(f.name)…"
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 120
+        req.setValue(SBStore.token, forHTTPHeaderField: "X-Token")
+
+        URLSession.shared.downloadTask(with: req) { tmp, resp, err in
+            DispatchQueue.main.async {
+                if let err {
+                    self.statusText = "下载失败：\(err.localizedDescription)"
+                    return
+                }
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                guard code == 200, let tmp else {
+                    let hint = code == 401 ? "令牌无效" : "HTTP \(code)"
+                    self.statusText = "下载失败：\(hint)"
+                    return
+                }
+                let dest = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("view-\(UUID().uuidString)-\(f.name)")
+                do {
+                    try FileManager.default.moveItem(at: tmp, to: dest)
+                    self.statusText = ""
+                    self.previewItem = PreviewItem(url: dest, name: f.name)
+                } catch {
+                    self.statusText = "保存失败：\(error.localizedDescription)"
+                }
+            }
+        }.resume()
+    }
+
+    private func deleteRemote(_ f: SBUploader.RemoteFile) {
+        let bases = SBStore.candidates
+        guard let base = bases.first else { return }
+
+        SBUploader.shared.delete(id: f.id, removeFile: true, via: base) { result in
+            DispatchQueue.main.async {
+                switch result {
+                case .success:
+                    remoteFiles.removeAll { $0.id == f.id }
+                    statusText = "已删除 \(f.name)"
+                case .failure(let e):
+                    statusText = "删除失败：\(e.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    // MARK: - 配置读写
+
+    private func normalized(_ raw: String) -> String? {
+        let t = SBStore.normalizeURL(raw)
+        return t.isEmpty ? nil : t
+    }
 
     private func reloadConfig() {
         savedLan = SBStore.lan
@@ -281,10 +409,8 @@ struct ContentView: View {
         lanInput = savedLan
         wanInput = savedWan
         tokenInput = savedToken
-        records = SBUploader.shared.loadRecords()
     }
 
-    /// 进入编辑态：把已保存的值回填到输入框，方便直接改
     private func startEditing() {
         lanInput = savedLan
         wanInput = savedWan
@@ -294,41 +420,23 @@ struct ContentView: View {
 
     private func saveConfig() {
         var ok = true
+        if lanInput.isEmpty { SBStore.clearLan() }
+        else if !SBStore.setLan(lanInput) { ok = false }
 
-        // 局域网：填了就覆盖，清空则删除
-        if lanInput.isEmpty {
-            SBStore.clearLan()
-        } else if !SBStore.setLan(lanInput) {
-            ok = false
-        }
+        if wanInput.isEmpty { SBStore.clearWan() }
+        else if !SBStore.setWan(wanInput) { ok = false }
 
-        // 公网：填了就覆盖，清空则删除
-        if wanInput.isEmpty {
-            SBStore.clearWan()
-        } else if !SBStore.setWan(wanInput) {
-            ok = false
-        }
-
-        // 令牌：填了就覆盖，清空不动（避免误删）
-        if !tokenInput.isEmpty, !SBStore.setToken(tokenInput) {
-            ok = false
-        }
+        if !tokenInput.isEmpty, !SBStore.setToken(tokenInput) { ok = false }
 
         if ok {
-            // 只有成功才回填，失败时保留用户输入，方便修改
             reloadConfig()
             statusText = "配置已保存"
+            Task { await refreshRemote() }
         } else {
             statusText = "保存失败：地址格式不对"
         }
         lanStatus = "未检测"
         wanStatus = "未检测"
-    }
-
-    /// 输入框下方的规范化预览
-    private func previewURL(_ raw: String) -> String? {
-        let t = SBStore.normalizeURL(raw)
-        return t.isEmpty ? nil : t
     }
 
     // MARK: - 检测
@@ -340,7 +448,6 @@ struct ContentView: View {
         wanStatus = savedWan.isEmpty ? "未配置" : "检测中…"
 
         let group = DispatchGroup()
-
         if !savedLan.isEmpty {
             group.enter()
             SBUploader.shared.ping(savedLan) { r in
@@ -359,7 +466,6 @@ struct ContentView: View {
                 group.leave()
             }
         }
-
         group.notify(queue: .main) { checking = false }
     }
 
@@ -385,7 +491,6 @@ struct ContentView: View {
     private func loadPhotos(_ items: [PhotosPickerItem]) {
         let snapshot = items
         photoItems = []
-
         for item in snapshot {
             item.loadTransferable(type: PickedImage.self) { result in
                 DispatchQueue.main.async {
@@ -432,7 +537,7 @@ struct ContentView: View {
                     self.progress = 1
                     self.statusText = "全部完成（\(list.count) 个）"
                     self.pickedFiles.removeAll()
-                    self.records = SBUploader.shared.loadRecords()
+                    Task { await self.refreshRemote() }
                 }
                 return
             }
@@ -446,16 +551,7 @@ struct ContentView: View {
                     : p
                 DispatchQueue.main.async { self.progress = overall }
             }, completion: { result in
-                switch result {
-                case .success(let r):
-                    SBUploader.shared.addRecord(.init(name: r.savedName, bytes: r.bytes,
-                                                      date: Date(), viaLan: r.viaLan,
-                                                      success: true, note: ""))
-                case .failure(let e):
-                    SBUploader.shared.addRecord(.init(name: f.name, bytes: f.bytes,
-                                                      date: Date(), viaLan: false,
-                                                      success: false,
-                                                      note: e.localizedDescription))
+                if case .failure(let e) = result {
                     DispatchQueue.main.async {
                         self.statusText = "\(f.name) 失败：\(e.localizedDescription)"
                     }
@@ -466,6 +562,76 @@ struct ContentView: View {
             })
         }
         next(0)
+    }
+}
+
+// MARK: - 预览
+
+struct PreviewItem: Identifiable {
+    let id = UUID()
+    let url: URL
+    let name: String
+}
+
+struct QuickLookView: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> QLPreviewController {
+        let c = QLPreviewController()
+        c.dataSource = context.coordinator
+        return c
+    }
+    func updateUIViewController(_ vc: QLPreviewController, context: Context) {}
+    func makeCoordinator() -> Coordinator { Coordinator(url: url) }
+
+    final class Coordinator: NSObject, QLPreviewControllerDataSource {
+        let url: URL
+        let item: PreviewURLItem
+        init(url: URL) {
+            self.url = url
+            self.item = PreviewURLItem(url: url)
+        }
+        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
+        func previewController(_ controller: QLPreviewController,
+                               previewItemAt index: Int) -> QLPreviewItem { item }
+    }
+}
+
+final class PreviewURLItem: NSObject, QLPreviewItem {
+    let previewItemURL: URL!
+    init(url: URL) { self.previewItemURL = url }
+}
+
+// MARK: - 诊断信息
+
+struct DiagnosticsView: View {
+    let text: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(text)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+            }
+            .navigationTitle("诊断信息")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(copied ? "已复制" : "复制") {
+                        UIPasteboard.general.string = text
+                        copied = true
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -480,7 +646,6 @@ struct PickedFile: Identifiable {
 
 struct PickedImage: Transferable {
     let file: PickedFile
-
     static let maxImageBytes = 120 * 1024 * 1024
 
     static var transferRepresentation: some TransferRepresentation {
@@ -497,9 +662,8 @@ struct PickedImage: Transferable {
         DataRepresentation(importedContentType: .image) { data in
             guard !data.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
             guard data.count <= maxImageBytes else {
-                let sizeText = byteText(Int64(data.count))
                 throw NSError(domain: "ShareBridge", code: -1, userInfo: [
-                    NSLocalizedDescriptionKey: "图片太大（\(sizeText)），请用「分享」方式传"
+                    NSLocalizedDescriptionKey: "图片太大，请用「分享」方式传"
                 ])
             }
             let stamp = Int(Date().timeIntervalSince1970)

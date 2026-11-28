@@ -41,30 +41,38 @@ jobs:
           xcode-select -p
           xcodebuild -version
 
-      # 只缓存下载包，不缓存 Cellar：
-      # 缓存 Cellar 会导致 keg 存在但 /opt/homebrew/bin 软链接缺失，
-      # brew 判定"已安装未链接"，xcodegen 命令找不到（exit 127）
-      - name: 缓存 Homebrew 下载包
+      # 直接下载 XcodeGen 官方预编译包，不走 brew
+      #
+      # 原因：brew install 要解析依赖、同步索引，通常 30–60 秒；
+      # 而且之前踩过"keg 已存在但软链接缺失 → exit 127"的坑。
+      # 官方 zip 里就是编译好的可执行文件，解压即用，稳定且快。
+      - name: 缓存 XcodeGen
+        id: cache-xcodegen
         uses: actions/cache@v6
         with:
-          path: ~/Library/Caches/Homebrew
-          key: brew-${{ runner.os }}-xcodegen-dl-v2
+          path: ~/xcodegen-bin
+          key: xcodegen-2.49.0-${{ runner.os }}-${{ runner.arch }}
 
-      - name: 安装 XcodeGen
+      - name: 准备 XcodeGen
         run: |
           set -euo pipefail
-          brew install xcodegen || true
-          brew link --overwrite xcodegen || true
-
-          if ! command -v xcodegen >/dev/null 2>&1; then
-            echo "::warning::xcodegen 不可用，重装"
-            brew uninstall --ignore-dependencies xcodegen || true
-            brew install xcodegen
-            brew link --overwrite xcodegen || true
+          BIN_DIR="$HOME/xcodegen-bin"
+          if [ ! -x "$BIN_DIR/xcodegen" ]; then
+            echo "缓存未命中，下载..."
+            mkdir -p "$BIN_DIR"
+            curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" \
+              https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip
+            unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xg"
+            cp -R "$RUNNER_TEMP/xg/xcodegen/"* "$BIN_DIR/" 2>/dev/null || true
+            if [ ! -x "$BIN_DIR/xcodegen" ]; then
+              echo "::error::解压后找不到 xcodegen"
+              find "$RUNNER_TEMP/xg" -maxdepth 3 -print
+              exit 1
+            fi
+            chmod +x "$BIN_DIR/xcodegen"
           fi
-
-          command -v xcodegen
-          xcodegen --version || true
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          "$BIN_DIR/xcodegen" --version
 
       - name: 生成 Xcode 工程
         run: |
@@ -110,7 +118,12 @@ jobs:
           APP="$RUNNER_TEMP/ShareBridge.xcarchive/Products/Applications/ShareBridge.app"
           [ -d "$APP" ] || { echo "::error::未找到 app bundle"; exit 1; }
 
-          brew install ldid
+          # 直接用官方预编译 ldid，不走 brew install
+          LDID="$RUNNER_TEMP/ldid"
+          curl -fsSL -o "$LDID" \
+            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_arm64
+          chmod +x "$LDID"
+          "$LDID" -h 2>&1 | head -2 || true
 
           MAIN_ENT="Entitlements/ShareBridge.entitlements"
           EXT_ENT="Entitlements/ShareExtension.entitlements"
@@ -119,11 +132,11 @@ jobs:
           done
 
           echo "--- 主 App 注入 ---"
-          ldid -S"$MAIN_ENT" "$APP/ShareBridge"
+          "$LDID" -S"$MAIN_ENT" "$APP/ShareBridge"
           echo "--- 扩展注入 ---"
           for EXT in "$APP"/PlugIns/*.appex; do
             BIN="$EXT/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$EXT/Info.plist")"
-            ldid -S"$EXT_ENT" "$BIN"
+            "$LDID" -S"$EXT_ENT" "$BIN"
             echo "  已注入: $BIN"
           done
 
@@ -133,7 +146,7 @@ jobs:
             [ -f "$BIN" ] || continue
             case "$BIN" in *.plist|*.png) continue;; esac
             echo "== $BIN =="
-            if ldid -e "$BIN" 2>/dev/null | grep -q 'application-groups'; then
+            if "$LDID" -e "$BIN" 2>/dev/null | grep -q 'application-groups'; then
               echo "  ✅ 含 application-groups"
               FREE=$((FREE+1))
             fi
