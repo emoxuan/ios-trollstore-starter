@@ -45,34 +45,43 @@ jobs:
       #
       # 原因：brew install 要解析依赖、同步索引，通常 30–60 秒；
       # 而且之前踩过"keg 已存在但软链接缺失 → exit 127"的坑。
-      # 官方 zip 里就是编译好的可执行文件，解压即用，稳定且快。
+      #
+      # 注意官方 zip 的结构是：
+      #   xcodegen/bin/xcodegen            ← 可执行文件
+      #   xcodegen/share/xcodegen/SettingPresets/...  ← 运行必需，不能丢
+      # 所以必须整个目录解压出来，只把 bin 加进 PATH，
+      # 否则 xcodegen 找不到 SettingPresets 会报错。
       - name: 缓存 XcodeGen
-        id: cache-xcodegen
         uses: actions/cache@v6
         with:
-          path: ~/xcodegen-bin
-          key: xcodegen-2.49.0-${{ runner.os }}-${{ runner.arch }}
+          path: ~/xcodegen-dist
+          key: xcodegen-2.49.0-${{ runner.os }}-${{ runner.arch }}-v2
 
       - name: 准备 XcodeGen
         run: |
           set -euo pipefail
-          BIN_DIR="$HOME/xcodegen-bin"
-          if [ ! -x "$BIN_DIR/xcodegen" ]; then
+          DIST="$HOME/xcodegen-dist"
+
+          if [ ! -x "$DIST/bin/xcodegen" ]; then
             echo "缓存未命中，下载..."
-            mkdir -p "$BIN_DIR"
+            rm -rf "$DIST" "$RUNNER_TEMP/xg"
+            mkdir -p "$RUNNER_TEMP/xg"
             curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" \
               https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip
             unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xg"
-            cp -R "$RUNNER_TEMP/xg/xcodegen/"* "$BIN_DIR/" 2>/dev/null || true
-            if [ ! -x "$BIN_DIR/xcodegen" ]; then
-              echo "::error::解压后找不到 xcodegen"
-              find "$RUNNER_TEMP/xg" -maxdepth 3 -print
-              exit 1
-            fi
-            chmod +x "$BIN_DIR/xcodegen"
+            mkdir -p "$HOME"
+            mv "$RUNNER_TEMP/xg/xcodegen" "$DIST"
+            chmod +x "$DIST/bin/xcodegen"
           fi
-          echo "$BIN_DIR" >> "$GITHUB_PATH"
-          "$BIN_DIR/xcodegen" --version
+
+          echo "$DIST/bin" >> "$GITHUB_PATH"
+          export PATH="$DIST/bin:$PATH"
+
+          echo "--- 版本 ---"
+          xcodegen --version
+
+          echo "--- SettingPresets 是否就位 ---"
+          ls "$DIST/share/xcodegen/SettingPresets/" | head -5
 
       - name: 生成 Xcode 工程
         run: |
