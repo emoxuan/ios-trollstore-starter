@@ -632,13 +632,7 @@ struct FilePreviewSheet: View {
         NavigationStack {
             Group {
                 if isImage, let ui = UIImage(contentsOfFile: item.url.path) {
-                    ScrollView([.horizontal, .vertical]) {
-                        Image(uiImage: ui)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxWidth: .infinity)
-                    }
-                    .background(Color(.systemBackground))
+                    ImagePreview(image: ui)
                 } else {
                     EmbeddedQuickLook(url: item.url)
                         .ignoresSafeArea(edges: .bottom)
@@ -657,6 +651,84 @@ struct FilePreviewSheet: View {
                     }
                 }
             }
+        }
+    }
+}
+
+/// 图片预览
+///
+/// 关键点：用 `GeometryReader` 拿到可用尺寸，再按比例算显示宽高。
+///
+/// 之前写成 ScrollView + `.frame(maxWidth: .infinity)`，
+/// 在双向滚动里 maxWidth 拿不到确定值，图片会按原始像素渲染，
+/// 于是大图只显示左上角一块，看起来像"被放大了"。
+///
+/// 放大后不靠 scaleEffect，而是直接放大 frame ——
+/// 这样 ScrollView 才知道内容变大了，可以用手指滚动查看局部。
+struct ImagePreview: View {
+    let image: UIImage
+
+    @State private var zoom: CGFloat = 1.0
+    @State private var lastZoom: CGFloat = 1.0
+
+    var body: some View {
+        GeometryReader { geo in
+            let base = fitSize(in: geo.size)
+
+            ScrollView([.horizontal, .vertical]) {
+                Image(uiImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: base.width * zoom, height: base.height * zoom)
+                    .frame(
+                        minWidth: geo.size.width,
+                        minHeight: geo.size.height,
+                        alignment: .center
+                    )
+                    .gesture(
+                        MagnificationGesture()
+                            .onChanged { v in
+                                zoom = clamp(lastZoom * v)
+                            }
+                            .onEnded { _ in
+                                lastZoom = zoom
+                                if zoom < 1.01 { resetZoom() }
+                            }
+                    )
+                    .onTapGesture(count: 2) {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            if zoom > 1 {
+                                resetZoom()
+                            } else {
+                                zoom = 2.5
+                                lastZoom = 2.5
+                            }
+                        }
+                    }
+            }
+            .background(Color(.systemBackground))
+        }
+    }
+
+    private func clamp(_ s: CGFloat) -> CGFloat {
+        min(max(s, 0.5), 8)
+    }
+
+    /// 等比缩放到容器内，且不超过原始像素尺寸（避免小图被拉伸）
+    private func fitSize(in container: CGSize) -> CGSize {
+        let iw = image.size.width
+        let ih = image.size.height
+        guard iw > 0, ih > 0, container.width > 0, container.height > 0 else {
+            return container
+        }
+        let r = min(container.width / iw, container.height / ih, 1.0)
+        return CGSize(width: iw * r, height: ih * r)
+    }
+
+    private func resetZoom() {
+        withAnimation(.easeInOut(duration: 0.15)) {
+            zoom = 1
+            lastZoom = 1
         }
     }
 }
