@@ -7,9 +7,11 @@ name: Build unsigned IPA
 on:
   push:
     branches: [ main ]
-    paths:                      # 只改文档就不必排队
+    paths:                      # 只在这些文件变动时才跑，改文档不必排队
       - 'Sources/**'
+      - 'Shared/**'
       - 'ShareExtension/**'
+      - 'Entitlements/**'
       - 'project.yml'
       - '.github/workflows/build-ipa.yml'
   workflow_dispatch:
