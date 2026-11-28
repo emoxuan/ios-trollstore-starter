@@ -14,7 +14,18 @@ enum SBStore {
     private static let kWan = "sb_wan"
     private static let kToken = "sb_token"
 
-    /// App Group 不可用时退化为标准 UserDefaults（本地调试容错）
+    /// App Group 是否真的可用
+    ///
+    /// 这个判断很重要：如果 App Group 失效（entitlements 没生效），
+    /// 主 App 和扩展会各自退回标准 UserDefaults，**互相看不到配置**，
+    /// 表现为扩展提示"还没配置"。这里显式暴露出来便于排查。
+    static var appGroupAvailable: Bool {
+        FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: appGroup
+        ) != nil
+    }
+
+    /// App Group 不可用时退化为标准 UserDefaults（仅本进程可见）
     private static var defaults: UserDefaults {
         UserDefaults(suiteName: appGroup) ?? .standard
     }

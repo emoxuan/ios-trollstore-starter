@@ -70,13 +70,16 @@ jobs:
           xcodebuild -list -project ShareBridge.xcodeproj
 
           echo "--- 确认产物不含任何凭据 ---"
-          for p in ShareBridge/Info.plist ShareExtension/Info.plist; do
-            [ -f "\" ] || continue
-            if /usr/libexec/PlistBuddy -c "Print :SBToken" "\" >/dev/null 2>&1; then
-              echo "::error::\ 里出现了 SBToken，不应打包凭据"
+          for plist in ShareBridge/Info.plist ShareExtension/Info.plist; do
+            if [ ! -f "$plist" ]; then
+              echo "  跳过（不存在）: $plist"
+              continue
+            fi
+            if /usr/libexec/PlistBuddy -c "Print :SBToken" "$plist" >/dev/null 2>&1; then
+              echo "::error::$plist 里出现了 SBToken，不应打包凭据"
               exit 1
             fi
-            echo "  \ 无令牌字段（正确）"
+            echo "  $plist 无令牌字段（正确）"
           done
 
       - name: 编译（关闭签名）

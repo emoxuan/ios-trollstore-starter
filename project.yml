@@ -36,9 +36,8 @@ targets:
         CFBundleDisplayName: ShareBridge
         CFBundleShortVersionString: "2.0.0"
         CFBundleVersion: "1"
-        UILaunchScreen: {}
-        UIApplicationSceneManifest:
-          UIApplicationSupportsMultipleScenes: false
+        UILaunchScreen:
+          UIColorName: ""
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         # 本地网络权限说明（触发权限弹窗必须）
@@ -49,9 +48,6 @@ targets:
           NSAllowsLocalNetworking: true
     entitlements:
       path: Entitlements/ShareBridge.entitlements
-      properties:
-        com.apple.security.application-groups:
-          - group.com.example.sharebridge
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.sharebridge
