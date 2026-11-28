@@ -1,11 +1,13 @@
 import Foundation
 
-/// 配置存取：主 App 与分享扩展通过 App Group 共享
+/// 配置存取：主 App 与分享扩展共享
 ///
-/// 设计要点：
-///   - 令牌和服务器地址**不打包进 IPA**，由用户在主 App 首次填写
-///   - 存在 App Group 的 UserDefaults 里，扩展读同一份
-///   - 这样公开仓库的任何产物都不含凭据
+/// 存储位置按优先级依次尝试，写的时候全部写一遍：
+///   1. App Group 的 UserDefaults（标准做法，需 entitlements 生效）
+///   2. App Group 容器里的 JSON 文件
+///   3. 无沙盒环境下可写的共享路径
+///
+/// 令牌和服务器地址**不打包进 IPA**，由用户在主 App 首次填写。
 enum SBStore {
 
     static let appGroup = "group.com.example.sharebridge"
@@ -13,51 +15,125 @@ enum SBStore {
     private static let kLan = "sb_lan"
     private static let kWan = "sb_wan"
     private static let kToken = "sb_token"
+    private static let fileName = "sb_config.json"
 
-    /// App Group 是否真的可用
-    ///
-    /// 这个判断很重要：如果 App Group 失效（entitlements 没生效），
-    /// 主 App 和扩展会各自退回标准 UserDefaults，**互相看不到配置**，
-    /// 表现为扩展提示"还没配置"。这里显式暴露出来便于排查。
+    // MARK: - 后端探测
+
+    /// App Group 是否可用（entitlements 真的生效时才有值）
     static var appGroupAvailable: Bool {
         FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: appGroup
         ) != nil
     }
 
-    /// App Group 不可用时退化为标准 UserDefaults（仅本进程可见）
-    private static var defaults: UserDefaults {
-        UserDefaults(suiteName: appGroup) ?? .standard
+    /// 可写的配置路径，按优先级排列
+    static var candidatePaths: [URL] {
+        var list: [URL] = []
+        if let base = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: appGroup
+        ) {
+            list.append(base.appendingPathComponent(fileName))
+        }
+        // 无沙盒时的共享位置
+        list.append(URL(fileURLWithPath: "/var/mobile/Library/Preferences/\(fileName)"))
+        // 兜底：临时目录
+        list.append(FileManager.default.temporaryDirectory.appendingPathComponent(fileName))
+        return list
     }
 
-    // MARK: - 局域网地址
+    // MARK: - 数据模型
+
+    private struct Payload: Codable {
+        var lan: String?
+        var wan: String?
+        var token: String?
+
+        var isEmpty: Bool {
+            (lan ?? "").isEmpty && (wan ?? "").isEmpty && (token ?? "").isEmpty
+        }
+    }
+
+    // MARK: - 读
+
+    private static func read() -> Payload {
+        // 1) UserDefaults
+        if let d = UserDefaults(suiteName: appGroup) {
+            let p = Payload(lan: d.string(forKey: kLan),
+                            wan: d.string(forKey: kWan),
+                            token: d.string(forKey: kToken))
+            if !p.isEmpty { return p }
+        }
+        // 2) 文件
+        for url in candidatePaths {
+            if let data = try? Data(contentsOf: url),
+               let p = try? JSONDecoder().decode(Payload.self, from: data),
+               !p.isEmpty {
+                return p
+            }
+        }
+        return Payload()
+    }
+
+    // MARK: - 写
+
+    private static func write(_ p: Payload) {
+        if let d = UserDefaults(suiteName: appGroup) {
+            d.set(p.lan, forKey: kLan)
+            d.set(p.wan, forKey: kWan)
+            d.set(p.token, forKey: kToken)
+            d.synchronize()
+        }
+        guard let data = try? JSONEncoder().encode(p) else { return }
+        for url in candidatePaths {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    // MARK: - 局域网
 
     @discardableResult
     static func setLan(_ v: String) -> Bool {
         let t = normalizeURL(v)
         guard !t.isEmpty else { return false }
-        defaults.set(t, forKey: kLan)
-        defaults.synchronize()
+        var p = read()
+        p.lan = t
+        write(p)
         return true
     }
 
-    static var lan: String {
-        (defaults.string(forKey: kLan) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    static var lan: String { read().lan ?? "" }
+
+    static func clearLan() {
+        var p = read()
+        p.lan = nil
+        write(p)
     }
 
-    // MARK: - 公网地址
+    // MARK: - 公网
 
     @discardableResult
     static func setWan(_ v: String) -> Bool {
-        let t = normalizeURL(v)
+        let raw = v.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.isEmpty {
+            var p = read()
+            p.wan = nil
+            write(p)
+            return true
+        }
+        let t = normalizeURL(raw)
         guard !t.isEmpty else { return false }
-        defaults.set(t, forKey: kWan)
-        defaults.synchronize()
+        var p = read()
+        p.wan = t
+        write(p)
         return true
     }
 
-    static var wan: String {
-        (defaults.string(forKey: kWan) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    static var wan: String { read().wan ?? "" }
+
+    static func clearWan() {
+        var p = read()
+        p.wan = nil
+        write(p)
     }
 
     // MARK: - 令牌
@@ -66,33 +142,30 @@ enum SBStore {
     static func setToken(_ v: String) -> Bool {
         let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return false }
-        defaults.set(t, forKey: kToken)
-        defaults.synchronize()
+        var p = read()
+        p.token = t
+        write(p)
         return true
     }
 
-    static var token: String {
-        (defaults.string(forKey: kToken) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    }
+    static var token: String { read().token ?? "" }
 
     static func clearToken() {
-        defaults.removeObject(forKey: kToken)
-        defaults.synchronize()
+        var p = read()
+        p.token = nil
+        write(p)
     }
 
     // MARK: - 派生
 
-    /// 候选地址：局域网优先，公网兜底
     static var candidates: [String] {
         [lan, wan].filter { !$0.isEmpty }
     }
 
-    /// 是否能开始上传
     static var ready: Bool {
         !candidates.isEmpty && !token.isEmpty
     }
 
-    /// 缺什么，返回给 UI 提示
     static var missingHint: String? {
         if candidates.isEmpty && token.isEmpty { return "请填写服务器地址和令牌" }
         if candidates.isEmpty { return "请填写至少一个服务器地址" }
@@ -100,32 +173,41 @@ enum SBStore {
         return nil
     }
 
-    // MARK: - 工具
+    // MARK: - URL 规范化
 
-    /// 补全协议头、去掉尾部斜杠
+    /// 把用户随手输入的内容整理成可用 URL
+    ///
+    ///   "192.168.1.10:8737"          → http://192.168.1.10:8737
+    ///   "http://192.168.1.10:8737/"  → http://192.168.1.10:8737
+    ///   "  HTTPS://a.com/x/  "       → https://a.com/x
+    ///   "a.com"                      → http://a.com
     static func normalizeURL(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return "" }
-        if !s.lowercased().hasPrefix("http://") && !s.lowercased().hasPrefix("https://") {
-            // 填的是纯 IP 或域名时补 http://，端口由用户自己写
-            s = "http://" + s
-        }
-        while s.hasSuffix("/") { s.removeLast() }
-        return s
-    }
 
-    /// 形如 "主机:端口" 的快捷填法：只有主机和端口时按 http 处理
-    static func looksLikeLAN(_ url: String) -> Bool {
-        let lower = url.lowercased()
-        if lower.hasPrefix("https://") { return false }
-        // 排除公网域名（含点但不像 IP 的）
-        let host = lower
-            .replacingOccurrences(of: "http://", with: "")
-            .split(separator: ":").first.map(String.init) ?? ""
-        let parts = host.split(separator: ".")
-        if parts.count == 4, parts.allSatisfy({ Int($0).map { n in n >= 0 && n <= 255 } ?? false }) {
-            return true
+        // 去掉粘贴时带进来的引号
+        s = s.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`"))
+
+        let lower = s.lowercased()
+        var scheme = "http://"
+        if lower.hasPrefix("https://") {
+            scheme = "https://"
+            s = String(s.dropFirst("https://".count))
+        } else if lower.hasPrefix("http://") {
+            s = String(s.dropFirst("http://".count))
+        } else if lower.hasPrefix("//") {
+            s = String(s.dropFirst(2))
         }
-        return lower.contains(".local") || host == "localhost"
+
+        while s.hasSuffix("/") { s.removeLast() }
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return "" }
+
+        while s.contains("//") { s = s.replacingOccurrences(of: "//", with: "/") }
+
+        // 含空格视为无效
+        if s.contains(" ") { return "" }
+
+        return scheme + s
     }
 }

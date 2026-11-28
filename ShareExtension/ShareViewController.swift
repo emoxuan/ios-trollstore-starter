@@ -39,9 +39,17 @@ class ShareViewController: UIViewController {
         setupUI()
 
         guard SBStore.ready else {
+            let groupOK = SBStore.appGroupAvailable ? "App Group 可用" : "App Group 不可用"
+            let paths = SBStore.candidatePaths.map { $0.path }.joined(separator: "\n")
             showResult(ok: false,
                        title: "还没配置",
-                       detail: "先在主 App 里填服务器地址和令牌\n（设置一次即可）")
+                       detail: "先在主 App 里填服务器地址和令牌\n\n"
+                             + "\(groupOK)\n"
+                             + "读到的地址数：\(SBStore.candidates.count)\n"
+                             + "令牌长度：\(SBStore.token.count)\n\n"
+                             + "若主 App 已填仍显示此提示，\n"
+                             + "说明两个进程读的不是同一份文件。\n\n"
+                             + "查找路径：\n\(paths)")
             return
         }
 

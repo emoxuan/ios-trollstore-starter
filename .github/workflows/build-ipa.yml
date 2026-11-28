@@ -96,6 +96,49 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
 
+      # CODE_SIGNING_ALLOWED=NO 会丢掉 entitlements，导致 App Group 失效，
+      # 主 App 与分享扩展互相读不到配置。
+      # 按 TrollStore README 的做法：用 ldid 把 entitlements 打进二进制，
+      # TrollStore 安装时会保留这些 entitlements。
+      - name: 注入 entitlements（ldid）
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/ShareBridge.xcarchive/Products/Applications/ShareBridge.app"
+          [ -d "$APP" ] || { echo "::error::未找到 app bundle"; exit 1; }
+
+          brew install ldid
+
+          MAIN_ENT="Entitlements/ShareBridge.entitlements"
+          EXT_ENT="Entitlements/ShareExtension.entitlements"
+          for f in "$MAIN_ENT" "$EXT_ENT"; do
+            [ -f "$f" ] || { echo "::error::缺少 $f"; exit 1; }
+          done
+
+          echo "--- 主 App 注入 ---"
+          ldid -S"$MAIN_ENT" "$APP/ShareBridge"
+          echo "--- 扩展注入 ---"
+          for EXT in "$APP"/PlugIns/*.appex; do
+            BIN="$EXT/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$EXT/Info.plist")"
+            ldid -S"$EXT_ENT" "$BIN"
+            echo "  已注入: $BIN"
+          done
+
+          echo "--- 校验 entitlements 是否写入 ---"
+          FREE=0
+          for BIN in "$APP/ShareBridge" "$APP"/PlugIns/*.appex/*; do
+            [ -f "$BIN" ] || continue
+            case "$BIN" in *.plist|*.png) continue;; esac
+            echo "== $BIN =="
+            if ldid -e "$BIN" 2>/dev/null | grep -q 'application-groups'; then
+              echo "  ✅ 含 application-groups"
+              FREE=$((FREE+1))
+            fi
+          done
+          if [ "$FREE" -eq 0 ]; then
+            echo "::error::没有任何二进制带 application-groups，App Group 不会生效"
+            exit 1
+          fi
+
       - name: 检查扩展是否嵌入
         run: |
           set -euo pipefail

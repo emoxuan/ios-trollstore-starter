@@ -4,10 +4,12 @@ import PhotosUI
 import UniformTypeIdentifiers
 
 struct ContentView: View {
-    // 配置
+    // 可编辑输入
     @State private var lanInput = ""
     @State private var wanInput = ""
     @State private var tokenInput = ""
+
+    // 已保存的（驱动 UI 状态）
     @State private var savedLan = ""
     @State private var savedWan = ""
     @State private var savedToken = ""
@@ -29,7 +31,14 @@ struct ContentView: View {
     @State private var statusText = ""
     @State private var records: [SBUploader.Record] = []
 
-    private var ready: Bool { !savedToken.isEmpty && (!savedLan.isEmpty || !savedWan.isEmpty) }
+    // 键盘焦点，用于主动收起
+    @FocusState private var focused: Field?
+
+    enum Field: Hashable { case lan, wan, token }
+
+    private var ready: Bool {
+        !savedToken.isEmpty && (!savedLan.isEmpty || !savedWan.isEmpty)
+    }
 
     var body: some View {
         NavigationStack {
@@ -44,11 +53,17 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("ShareBridge")
+            .scrollDismissesKeyboard(.interactively)
             .toolbar {
                 if !pickedFiles.isEmpty && !uploading {
                     ToolbarItem(placement: .navigationBarTrailing) {
                         Button("上传", action: startUpload).bold()
                     }
+                }
+                // 键盘弹出时给一个明确的收起按钮
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("收起键盘") { focused = nil }
                 }
             }
             .onAppear(perform: reloadConfig)
@@ -56,6 +71,9 @@ struct ContentView: View {
                 guard !items.isEmpty else { return }
                 loadPhotos(items)
             }
+            .simultaneousGesture(
+                TapGesture().onEnded { focused = nil }
+            )
             .sheet(isPresented: $showFilePicker) {
                 DocumentPicker { urls in
                     for u in urls { addFile(url: u) }
@@ -67,7 +85,7 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 配置
+    // MARK: - 配置区
 
     private var configSection: some View {
         Section {
@@ -77,32 +95,60 @@ struct ContentView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
+                    .focused($focused, equals: .lan)
+                    .submitLabel(.done)
+                    .onSubmit { focused = nil }
+                if !lanInput.isEmpty, let fixed = previewURL(lanInput) {
+                    if fixed != lanInput.trimmingCharacters(in: .whitespaces) {
+                        Text("将保存为 \(fixed)")
+                            .font(.caption2)
+                            .foregroundStyle(.blue)
+                    }
+                }
             }
+
             VStack(alignment: .leading, spacing: 4) {
                 Text("公网地址（可选）").font(.caption).foregroundStyle(.secondary)
                 TextField("https://你的域名", text: $wanInput)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
+                    .focused($focused, equals: .wan)
+                    .submitLabel(.done)
+                    .onSubmit { focused = nil }
+                if !wanInput.isEmpty, let fixed = previewURL(wanInput) {
+                    if fixed != wanInput.trimmingCharacters(in: .whitespaces) {
+                        Text("将保存为 \(fixed)")
+                            .font(.caption2)
+                            .foregroundStyle(.blue)
+                    }
+                }
             }
+
             VStack(alignment: .leading, spacing: 4) {
                 Text("访问令牌").font(.caption).foregroundStyle(.secondary)
                 TextField("在电脑端 ShareBridge 界面复制", text: $tokenInput)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .focused($focused, equals: .token)
+                    .submitLabel(.done)
+                    .onSubmit { focused = nil }
             }
 
-            Button("保存配置") { saveConfig() }
-                .disabled(lanInput.isEmpty && wanInput.isEmpty || tokenInput.isEmpty)
+            Button("保存配置") {
+                focused = nil
+                saveConfig()
+            }
+            .disabled((lanInput.isEmpty && wanInput.isEmpty && savedLan.isEmpty && savedWan.isEmpty)
+                      || (tokenInput.isEmpty && savedToken.isEmpty))
 
             if ready {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                    Text("已配置").font(.footnote).foregroundStyle(.secondary)
-                }
+                Button("重新编辑配置") { startEditing() }
                 Button("清除令牌", role: .destructive) {
                     SBStore.clearToken()
                     reloadConfig()
+                    tokenInput = ""
+                    statusText = "令牌已清除"
                 }
             } else if let hint = SBStore.missingHint {
                 Text(hint).font(.footnote).foregroundStyle(.orange)
@@ -110,7 +156,7 @@ struct ContentView: View {
         } header: {
             Text("第 1 步：填服务器信息")
         } footer: {
-            Text("地址和令牌只存在本机（App Group），不打包进安装包，也不上传到任何服务器。局域网填电脑的 IP 加端口即可，不用写 http://")
+            Text("地址和令牌只存在本机，不打包进安装包。局域网填电脑 IP 加端口即可，http:// 会自动补。")
         }
     }
 
@@ -129,7 +175,7 @@ struct ContentView: View {
         } header: {
             Text("第 2 步：确认能连通")
         } footer: {
-            Text("首次点这个按钮时，系统会问是否允许访问本地网络，选「允许」。分享扩展自己没有权限弹窗，必须在这里授权一次。")
+            Text("首次点这个按钮时系统会询问本地网络权限，请选「允许」。分享扩展自己没有权限弹窗。")
         }
     }
 
@@ -137,14 +183,14 @@ struct ContentView: View {
 
     private var pickSection: some View {
         Section("第 3 步：选择内容") {
-            Button { showFilePicker = true } label: {
+            Button { focused = nil; showFilePicker = true } label: {
                 Label("从「文件」选择", systemImage: "folder")
             }
             PhotosPicker(selection: $photoItems, maxSelectionCount: 10,
                          matching: .any(of: [.images, .videos])) {
                 Label("从「照片」选择", systemImage: "photo.on.rectangle")
             }
-            Button { showCamera = true } label: {
+            Button { focused = nil; showCamera = true } label: {
                 Label("拍照", systemImage: "camera")
             }
             .disabled(!UIImagePickerController.isSourceTypeAvailable(.camera))
@@ -217,40 +263,50 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 配置读写
+    // MARK: - 配置
 
     private func reloadConfig() {
         savedLan = SBStore.lan
         savedWan = SBStore.wan
         savedToken = SBStore.token
-        if lanInput.isEmpty { lanInput = savedLan }
-        if wanInput.isEmpty { wanInput = savedWan }
+        lanInput = savedLan
+        wanInput = savedWan
+        tokenInput = savedToken
         records = SBUploader.shared.loadRecords()
+    }
+
+    /// 进入编辑态：把已保存的值回填到输入框，方便直接改
+    private func startEditing() {
+        lanInput = savedLan
+        wanInput = savedWan
+        tokenInput = savedToken
+        focused = .lan
     }
 
     private func saveConfig() {
         var ok = true
-        if !lanInput.isEmpty {
-            ok = SBStore.setLan(lanInput) && ok
-            savedLan = SBStore.lan
-        }
-        if !wanInput.isEmpty {
+        if !lanInput.isEmpty { ok = SBStore.setLan(lanInput) && ok }
+        if !wanInput.isEmpty || !savedWan.isEmpty {
             ok = SBStore.setWan(wanInput) && ok
-            savedWan = SBStore.wan
         }
-        if !tokenInput.isEmpty {
-            ok = SBStore.setToken(tokenInput) && ok
-            savedToken = SBStore.token
-        }
-        tokenInput = ""
-        statusText = ok ? "配置已保存" : "保存失败，检查地址格式"
+        if !tokenInput.isEmpty { ok = SBStore.setToken(tokenInput) && ok }
+
+        reloadConfig()
+        statusText = ok ? "配置已保存" : "保存失败：地址格式不对"
         lanStatus = "未检测"
         wanStatus = "未检测"
+    }
+
+    /// 输入框下方的规范化预览
+    private func previewURL(_ raw: String) -> String? {
+        let t = SBStore.normalizeURL(raw)
+        return t.isEmpty ? nil : t
     }
 
     // MARK: - 检测
 
     private func checkAll() {
+        focused = nil
         checking = true
         lanStatus = savedLan.isEmpty ? "未配置" : "检测中…"
         wanStatus = savedWan.isEmpty ? "未配置" : "检测中…"
@@ -400,7 +456,6 @@ struct PickedImage: Transferable {
     static let maxImageBytes = 120 * 1024 * 1024
 
     static var transferRepresentation: some TransferRepresentation {
-        // 视频走文件路径，不占内存
         FileRepresentation(importedContentType: .movie) { received in
             let name = received.file.lastPathComponent
             let staged = FileManager.default.temporaryDirectory
@@ -411,7 +466,6 @@ struct PickedImage: Transferable {
             guard size > 0 else { throw CocoaError(.fileReadCorruptFile) }
             return PickedImage(file: PickedFile(name: name, url: staged, bytes: size))
         }
-        // 图片读成 Data 再落盘
         DataRepresentation(importedContentType: .image) { data in
             guard !data.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
             guard data.count <= maxImageBytes else {
