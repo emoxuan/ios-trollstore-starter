@@ -1,0 +1,109 @@
+name: ShareBridge
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    # 全部关闭签名：TrollStore 安装时会用假根证书重签
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+    CODE_SIGN_IDENTITY: ""
+    DEVELOPMENT_TEAM: ""
+    SWIFT_VERSION: "5.0"
+
+targets:
+  # ---------- 主 App ----------
+  ShareBridge:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Sources
+        excludes:
+          - "Info.plist"
+      - path: Shared
+    dependencies:
+      - target: ShareExtension
+        embed: true
+        codeSign: false
+    info:
+      path: Sources/Info.plist
+      properties:
+        CFBundleDisplayName: ShareBridge
+        CFBundleShortVersionString: "2.0.0"
+        CFBundleVersion: "1"
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        # 本地网络权限说明（触发权限弹窗必须）
+        NSLocalNetworkUsageDescription: 用于把文件直接传到同一 Wi-Fi 下的电脑
+        NSCameraUsageDescription: 用于拍照后直接传到电脑
+        # 允许 HTTP 连局域网 IP（iOS 17+ 默认禁止）
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+    entitlements:
+      path: Entitlements/ShareBridge.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.example.sharebridge
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.sharebridge
+        PRODUCT_NAME: ShareBridge
+        TARGETED_DEVICE_FAMILY: "1"
+        MARKETING_VERSION: "2.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+
+  # ---------- 分享扩展 ----------
+  ShareExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: ShareExtension
+        excludes:
+          - "Info.plist"
+      - path: Shared
+    info:
+      path: ShareExtension/Info.plist
+      properties:
+        CFBundleDisplayName: 传到ShareBridge
+        CFBundleShortVersionString: "2.0.0"
+        CFBundleVersion: "1"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsFileWithMaxCount: 10
+              NSExtensionActivationSupportsImageWithMaxCount: 10
+              NSExtensionActivationSupportsMovieWithMaxCount: 10
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+              NSExtensionActivationSupportsText: true
+    entitlements:
+      path: Entitlements/ShareExtension.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.example.sharebridge
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.sharebridge.share
+        PRODUCT_NAME: ShareExtension
+        SKIP_INSTALL: "YES"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+
+schemes:
+  ShareBridge:
+    build:
+      targets:
+        ShareBridge: all
+    run:
+      config: Debug
+    archive:
+      config: Release

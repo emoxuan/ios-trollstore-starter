@@ -1,0 +1,23 @@
+# XcodeGen 生成
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+build/
+*.ipa
+*.xcarchive
+.DS_Store
+
+# XcodeGen 由 project.yml 的 info 段生成
+Sources/Info.plist
+ShareExtension/Info.plist
+
+# 任何本地凭据都不可提交
+*.env
+Secrets.xcconfig
+
+# Python
+__pycache__/
+*.pyc
+
+# 历史备份（本地保留，不提交）
+.git-old-backup/

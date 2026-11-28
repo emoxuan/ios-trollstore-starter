@@ -1,0 +1,170 @@
+name: Build unsigned IPA
+
+# 云端 macOS 编译 iOS App（含 Share Extension），产出未签名 IPA 供 TrollStore 安装
+# 公开仓库的标准 macOS runner 免费且不限分钟
+# 配置与用法见 README.md
+
+on:
+  push:
+    branches: [ main ]
+    paths:                      # 只改文档就不必排队
+      - 'Sources/**'
+      - 'ShareExtension/**'
+      - 'project.yml'
+      - '.github/workflows/build-ipa.yml'
+  workflow_dispatch:
+
+# 连续 push 时取消旧任务，避免重复排队
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ipa:
+    runs-on: macos-26           # arm64 标准 runner，公开仓库免费不限分钟
+    timeout-minutes: 20         # 防止卡死一路跑到 6 小时上限
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v6
+
+      - name: 显示环境
+        run: |
+          sw_vers
+          uname -m
+          xcode-select -p
+          xcodebuild -version
+
+      # 只缓存下载包，不缓存 Cellar：
+      # 缓存 Cellar 会导致 keg 存在但 /opt/homebrew/bin 软链接缺失，
+      # brew 判定"已安装未链接"，xcodegen 命令找不到（exit 127）
+      - name: 缓存 Homebrew 下载包
+        uses: actions/cache@v6
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: brew-${{ runner.os }}-xcodegen-dl-v2
+
+      - name: 安装 XcodeGen
+        run: |
+          set -euo pipefail
+          brew install xcodegen || true
+          brew link --overwrite xcodegen || true
+
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            echo "::warning::xcodegen 不可用，重装"
+            brew uninstall --ignore-dependencies xcodegen || true
+            brew install xcodegen
+            brew link --overwrite xcodegen || true
+          fi
+
+          command -v xcodegen
+          xcodegen --version || true
+
+      - name: 生成 Xcode 工程
+        run: |
+          set -euo pipefail
+          xcodegen generate
+          echo "--- 工程里的 target ---"
+          xcodebuild -list -project ShareBridge.xcodeproj
+
+          echo "--- 确认产物不含任何凭据 ---"
+          for p in ShareBridge/Info.plist ShareExtension/Info.plist; do
+            [ -f "\" ] || continue
+            if /usr/libexec/PlistBuddy -c "Print :SBToken" "\" >/dev/null 2>&1; then
+              echo "::error::\ 里出现了 SBToken，不应打包凭据"
+              exit 1
+            fi
+            echo "  \ 无令牌字段（正确）"
+          done
+
+      - name: 编译（关闭签名）
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project ShareBridge.xcodeproj \
+            -scheme ShareBridge \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/ShareBridge.xcarchive" \
+            clean archive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: 检查扩展是否嵌入
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/ShareBridge.xcarchive/Products/Applications/ShareBridge.app"
+          [ -d "$APP" ] || { echo "::error::未找到 app bundle: $APP"; find "$RUNNER_TEMP" -maxdepth 4 -print; exit 1; }
+
+          echo "--- App 内结构 ---"
+          ls -la "$APP"
+
+          echo "--- PlugIns 目录（Share Extension 应在此）---"
+          if [ ! -d "$APP/PlugIns" ]; then
+            echo "::error::没有 PlugIns 目录，扩展未嵌入，安装后分享面板里不会出现"
+            exit 1
+          fi
+          ls -la "$APP/PlugIns"
+
+          EXTS=$(find "$APP/PlugIns" -maxdepth 1 -name "*.appex" -type d | wc -l | tr -d ' ')
+          echo "找到 $EXTS 个 .appex"
+          if [ "$EXTS" -eq 0 ]; then
+            echo "::error::PlugIns 里没有 .appex"
+            exit 1
+          fi
+
+          echo "--- 扩展的 Info.plist ---"
+          for EXT in "$APP"/PlugIns/*.appex; do
+            echo "== $EXT =="
+            /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPointIdentifier" "$EXT/Info.plist" || true
+            /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPrincipalClass" "$EXT/Info.plist" || true
+            BIN="$EXT/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$EXT/Info.plist")"
+            echo "-- 扩展二进制架构 --"
+            lipo -info "$BIN" || true
+          done
+
+      - name: 打包成 IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="$RUNNER_TEMP/ShareBridge.xcarchive/Products/Applications/ShareBridge.app"
+
+          echo "--- 确认架构（必须 arm64，出现 sim-arm64 说明 destination 写错了）---"
+          lipo -info "$APP_PATH/ShareBridge" || true
+
+          echo "--- 确认签名已移除 ---"
+          codesign -dv "$APP_PATH" 2>&1 || echo "未签名（符合预期）"
+
+          STAGE="$RUNNER_TEMP/ipa-stage"
+          mkdir -p "$STAGE/Payload"
+          /bin/cp -R "$APP_PATH" "$STAGE/Payload/"
+
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist")
+          BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_PATH/Info.plist")
+
+          # 产物命名：ShareBridge-v1.0.0-b<构建号>-<短提交号>.ipa
+          # 短提交号便于一眼对上某次构建，版本号跟着 project.yml 走
+          SHA_SHORT=$(echo "${GITHUB_SHA}" | cut -c1-7)
+          BASE_NAME="ShareBridge-v${VERSION}-b${BUILD}-${SHA_SHORT}"
+          IPA_NAME="${BASE_NAME}.ipa"
+
+          cd "$STAGE"
+          /usr/bin/zip -qry -X "$RUNNER_TEMP/$IPA_NAME" Payload
+
+          echo "IPA_NAME=$IPA_NAME" >> "$GITHUB_ENV"
+          echo "ARTIFACT_NAME=${BASE_NAME}" >> "$GITHUB_ENV"
+          echo "已生成: $IPA_NAME"
+          ls -lh "$RUNNER_TEMP/$IPA_NAME"
+          echo "--- IPA 结构 ---"
+          unzip -Z1 "$RUNNER_TEMP/$IPA_NAME" | head -20
+          echo "--- IPA 内是否含 appex ---"
+          unzip -Z1 "$RUNNER_TEMP/$IPA_NAME" | grep -i "appex" | head -5 || echo "⚠️ IPA 里没找到 appex"
+
+      - name: 上传 IPA
+        uses: actions/upload-artifact@v7
+        with:
+          # 产物名与 IPA 文件名一致，下载后一眼知道是哪一版
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ runner.temp }}/${{ env.IPA_NAME }}
+          if-no-files-found: error
+          retention-days: 7
