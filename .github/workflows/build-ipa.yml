@@ -110,6 +110,12 @@ jobs:
       - name: 编译（关闭签名）
         run: |
           set -euo pipefail
+
+          # 把编译输出同时写进文件：失败时把 error 行抽出来
+          # 打印成 annotation，这样不用登录也能在 Actions 页面看到
+          LOG="$RUNNER_TEMP/build.log"
+
+          set +e
           xcodebuild \
             -project ShareBridge.xcodeproj \
             -scheme ShareBridge \
@@ -119,7 +125,21 @@ jobs:
             clean archive \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
+            CODE_SIGN_IDENTITY="" 2>&1 | tee "$LOG"
+          RC=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$RC" -ne 0 ]; then
+            echo "=========== 编译失败，错误摘要 ==========="
+            grep -E "error:|错误:" "$LOG" | head -20 | while IFS= read -r line; do
+              echo "::error::$(echo "$line" | sed 's/^ *//')"
+            done
+            echo "=========== 失败处的上下文 ==========="
+            grep -n -E "error:" "$LOG" | head -5 | while IFS=: read -r ln rest; do
+              sed -n "$((ln>4?ln-4:1)),$((ln+4))p" "$LOG"
+            done
+            exit 1
+          fi
 
       # CODE_SIGNING_ALLOWED=NO 会丢掉 entitlements，导致 App Group 失效，
       # 主 App 与分享扩展互相读不到配置。
