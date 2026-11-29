@@ -42,15 +42,8 @@ struct ContentView: View {
             Text("「\(item.name)」会从电脑上一并删除，无法恢复。")
         }
         .alert(model.updateAlertTitle, isPresented: $model.showUpdateAlert) {
-            if let info = model.updateInfo, info.isNewer {
-                Button("用 TrollStore 安装") { model.installUpdate(info) }
-                Button("打开 Release 页面") {
-                    SBUpdater.shared.openReleasePage(info.releasePage)
-                }
-                Button("以后再说", role: .cancel) {}
-            } else {
-                Button("好", role: .cancel) {}
-            }
+            // 现在这个弹窗只用于「检查更新失败」，成功时会直接跳 TrollStore
+            Button("好", role: .cancel) {}
         } message: {
             Text(model.updateAlertMessage)
         }

@@ -25,27 +25,6 @@ struct SettingsView: View {
                     Spacer()
                     Button("收起键盘") { focused = nil }
                 }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Menu {
-                        Button {
-                            Task { await m.refreshRemote() }
-                        } label: {
-                            Label("刷新已收文件", systemImage: "arrow.clockwise")
-                        }
-                        Button {
-                            m.checkUpdate()
-                        } label: {
-                            Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
-                        }
-                        Button {
-                            m.showDiagnostics = true
-                        } label: {
-                            Label("诊断信息", systemImage: "stethoscope")
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                    }
-                }
             }
         }
     }
@@ -154,17 +133,22 @@ struct SettingsView: View {
         Section {
             LabeledContent("当前版本", value: SBUpdater.currentVersion)
 
+            // 一个按钮搞定：检查 → 有新版直接装
+            //
+            // 之前拆成「检查更新」和「用 TrollStore 安装」两个按钮，
+            // 第一步只是查版本，用户还得再点一次，多此一举。
             Button {
-                m.checkUpdate()
+                m.checkAndInstall()
             } label: {
                 HStack {
                     Image(systemName: m.checkingUpdate
-                          ? "hourglass" : "arrow.triangle.2.circlepath")
-                    Text(m.checkingUpdate ? "检查中…" : "检查更新")
+                          ? "hourglass" : "arrow.down.circle")
+                    Text(m.checkingUpdate ? "检查中…" : "检查更新并安装")
                 }
             }
             .disabled(m.checkingUpdate)
 
+            // 查完的结果就地显示，不再弹窗
             if let info = m.updateInfo {
                 if info.isNewer {
                     VStack(alignment: .leading, spacing: 4) {
@@ -177,24 +161,36 @@ struct SettingsView: View {
                                 .lineLimit(6)
                         }
                     }
-                    Button("用 TrollStore 安装 \(info.latestVersion)") {
-                        m.installUpdate(info)
-                    }
-                    .bold()
                 } else {
                     Text("已是最新版本")
                         .font(.footnote).foregroundStyle(.green)
                 }
+            }
 
-                Button("打开 Release 页面") {
-                    SBUpdater.shared.openReleasePage(info.releasePage)
+            // 想自己看 Release 页、下载旧版时用
+            Button {
+                m.openRepository()
+            } label: {
+                HStack {
+                    Image(systemName: "chevron.left.forwardslash.chevron.right")
+                        .font(.footnote)
+                    Text("在 GitHub 上查看")
+                    Spacer()
+                    Image(systemName: "arrow.up.right.square")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
-                .font(.footnote)
+            }
+
+            Button {
+                m.showDiagnostics = true
+            } label: {
+                Label("诊断信息", systemImage: "stethoscope")
             }
         } header: {
             Text("关于")
         } footer: {
-            Text("「用 TrollStore 安装」会直接调起 TrollStore 覆盖安装，不需要先删除。\n需要 TrollStore 设置里开启 URL Scheme。")
+            Text("「检查更新并安装」会自动读最新版本，有新版时直接调起 TrollStore 覆盖安装，不需要先删除。\n需要 TrollStore 设置里开启 URL Scheme。")
         }
     }
 }

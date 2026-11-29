@@ -458,32 +458,33 @@ final class SBModel: ObservableObject {
 
     // MARK: - 更新
 
-    func checkUpdate() {
+    /// 检查 + 有新版直接装，一个按钮完成
+    ///
+    /// 之前拆成两个按钮（先查、再点安装），多一次点击没意义。
+    /// 现在查完有新版就直接调起 TrollStore；已是最新就给个提示。
+    func checkAndInstall() {
         guard !checkingUpdate else { return }
         checkingUpdate = true
+        updateInfo = nil
 
         SBUpdater.shared.check { [weak self] result in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.checkingUpdate = false
+
                 switch result {
                 case .success(let info):
                     self.updateInfo = info
                     if info.isNewer {
-                        self.updateAlertTitle = "发现新版本 \(info.latestVersion)"
-                        self.updateAlertMessage = info.notes.isEmpty
-                            ? "当前 \(SBUpdater.currentVersion)，最新 \(info.latestVersion)。"
-                            : String(info.notes.prefix(400))
+                        self.installUpdate(info)
                     } else {
-                        self.updateAlertTitle = "已是最新"
-                        self.updateAlertMessage = "当前版本 \(SBUpdater.currentVersion)"
+                        self.statusText = "已是最新版本 \(SBUpdater.currentVersion)"
                     }
                 case .failure(let e):
-                    self.updateInfo = nil
-                    self.updateAlertTitle = "检查失败"
+                    self.updateAlertTitle = "检查更新失败"
                     self.updateAlertMessage = e.localizedDescription
+                    self.showUpdateAlert = true
                 }
-                self.showUpdateAlert = true
             }
         }
     }
@@ -496,6 +497,13 @@ final class SBModel: ObservableObject {
         if !SBUpdater.shared.installWithTrollStore(ipaURL: ipa) {
             statusText = "无法调起 TrollStore，已打开下载页"
             SBUpdater.shared.openReleasePage(info.releasePage)
+        }
+    }
+
+    /// 打开 GitHub 仓库的 Releases 页面
+    func openRepository() {
+        if let url = URL(string: "https://github.com/\(SBUpdater.repo)/releases") {
+            UIApplication.shared.open(url)
         }
     }
 

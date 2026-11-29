@@ -34,7 +34,7 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: ShareBridge
-        CFBundleShortVersionString: "2.3.4"
+        CFBundleShortVersionString: "2.4.0"
         CFBundleVersion: "1"
         UILaunchScreen:
           UIColorName: ""
@@ -60,7 +60,7 @@ targets:
         PRODUCT_NAME: ShareBridge
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "2.3.4"
+        MARKETING_VERSION: "2.4.0"
         CURRENT_PROJECT_VERSION: "1"
 
   # ---------- 分享扩展 ----------
@@ -77,7 +77,7 @@ targets:
       path: ShareExtension/Info.plist
       properties:
         CFBundleDisplayName: 传到ShareBridge
-        CFBundleShortVersionString: "2.3.4"
+        CFBundleShortVersionString: "2.4.0"
         CFBundleVersion: "1"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.share-services

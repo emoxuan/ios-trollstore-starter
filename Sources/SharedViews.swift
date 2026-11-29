@@ -118,12 +118,18 @@ struct FilePreviewSheet: View {
 ///
 /// 直接喂远程 URL，靠服务端的 Range 支持边下边播，
 /// 893 MB 的视频也不用等它整个下载完。
+///
+/// 注意：不要用 loadValuesAsynchronously 预探 playable，
+/// 那个 API 对远程 HTTP 资源经常不回调，表现就是一直卡在「准备中」。
+/// 改成直接创建播放器 + 轮询 item.status。
 struct VideoPlayerView: View {
     let url: URL
     let title: String
 
     @State private var player: AVPlayer?
+    @State private var statusText = "准备中…"
     @State private var failed = false
+    @State private var timer: Timer?
 
     var body: some View {
         Group {
@@ -134,48 +140,65 @@ struct VideoPlayerView: View {
                         .foregroundStyle(.orange)
                     Text("无法播放")
                         .font(.headline)
-                    Text("可能是格式不支持，或网络中断")
+                    Text(statusText)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 32)
                 }
             } else if let player {
                 AVPlayerControllerRepresentable(player: player)
                     .ignoresSafeArea(edges: .bottom)
             } else {
-                ProgressView("准备中…")
+                ProgressView(statusText)
             }
         }
         .onAppear(perform: setup)
-        .onDisappear {
-            player?.pause()
-            player = nil
-        }
+        .onDisappear(perform: teardown)
     }
 
     private func setup() {
         guard player == nil else { return }
 
-        // 令牌放在请求头里，AVPlayer 每次 Range 请求都会带上
-        let asset = AVURLAsset(url: url, options: [
-            "AVURLAssetHTTPHeaderFieldsKey": ["X-Token": SBStore.token]
-        ])
+        // URL 里已经带 token，不需要额外请求头，
+        // 少一个失败点（AVURLAssetHTTPHeaderFieldsKey 是私有键，
+        // 部分系统版本不认，会让请求直接 401）
+        let item = AVPlayerItem(url: url)
+        let p = AVPlayer(playerItem: item)
+        p.allowsExternalPlayback = true
+        player = p
+        p.play()
 
-        // 先探一下能不能播，避免黑屏没提示
-        asset.loadValuesAsynchronously(forKeys: ["playable", "duration"]) { [weak asset] in
-            DispatchQueue.main.async {
-                guard let asset else { return }
-                var err: NSError?
-                let status = asset.statusOfValue(forKey: "playable", error: &err)
-                if status == .failed || !asset.isPlayable {
+        // 轮询状态：readyToPlay 就停，failed 就报错，超时 25 秒也报错
+        var ticks = 0
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { t in
+            ticks += 1
+            switch item.status {
+            case .readyToPlay:
+                t.invalidate()
+                statusText = ""
+            case .failed:
+                t.invalidate()
+                failed = true
+                statusText = item.error?.localizedDescription ?? "解码失败"
+            case .unknown:
+                statusText = "缓冲中…"
+                if ticks > 50 {   // 25 秒
+                    t.invalidate()
                     failed = true
-                    return
+                    statusText = "连接超时，检查服务端是否在运行、是否同一 Wi-Fi"
                 }
-                let p = AVPlayer(playerItem: AVPlayerItem(asset: asset))
-                p.allowsExternalPlayback = true
-                player = p
-                p.play()
+            @unknown default:
+                break
             }
         }
+    }
+
+    private func teardown() {
+        timer?.invalidate()
+        timer = nil
+        player?.pause()
+        player = nil
     }
 }
 
