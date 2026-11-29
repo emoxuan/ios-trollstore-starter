@@ -441,12 +441,14 @@ final class SBModel: ObservableObject {
         remoteError = ""
 
         var lastError = ""
-        for base in SBStore.candidates {
+        // 用「上次可用优先」的顺序：手机走蜂窝网时不必每次都先等局域网超时
+        for base in SBUploader.shared.orderedCandidates() {
             let result: Result<[SBUploader.RemoteFile], Error> = await withCheckedContinuation { cont in
                 SBUploader.shared.listFiles(via: base) { cont.resume(returning: $0) }
             }
             switch result {
             case .success(let list):
+                SBUploader.shared.rememberGood(base)
                 remoteFiles = list
                 saveRemoteCache(list)
                 loadingRemote = false
@@ -466,12 +468,20 @@ final class SBModel: ObservableObject {
     /// 893 MB 的视频也能拖进度条，不用先等整个文件下完。
     /// 其他类型仍先下载到本地再打开。
     func openRemote(_ f: SBUploader.RemoteFile) {
-        guard let base = SBStore.candidates.first,
-              let url = SBUploader.shared.fileURL(id: f.id, via: base) else {
-            statusText = "无法生成下载链接"
-            return
+        // 先用可用地址，不要硬用局域网。
+        // 手机走蜂窝网时局域网不通，之前会直接「无法生成下载链接」。
+        SBUploader.shared.resolveBase { [weak self] resolved in
+            guard let self else { return }
+            guard let base = resolved,
+                  let url = SBUploader.shared.fileURL(id: f.id, via: base) else {
+                DispatchQueue.main.async { self.statusText = "无法连接服务器" }
+                return
+            }
+            self.beginOpen(f, url: url)
         }
+    }
 
+    private func beginOpen(_ f: SBUploader.RemoteFile, url: URL) {
         let ext = (f.name as NSString).pathExtension.lowercased()
         let isVideo = ["mov", "mp4", "m4v", "avi", "mkv"].contains(ext)
 
@@ -533,16 +543,24 @@ final class SBModel: ObservableObject {
     }
 
     func confirmDelete(_ f: SBUploader.RemoteFile) {
-        guard let base = SBStore.candidates.first else { return }
-        SBUploader.shared.delete(id: f.id, removeFile: true, via: base) { [weak self] result in
-            DispatchQueue.main.async {
-                switch result {
-                case .success:
-                    self?.remoteFiles.removeAll { $0.id == f.id }
-                    self?.selectedIDs.remove(f.id)
-                    self?.statusText = "已删除 \(f.name)"
-                case .failure(let e):
-                    self?.statusText = "删除失败：\(e.localizedDescription)"
+        // 先在可用地址里挑一个，而不是硬用局域网
+        SBUploader.shared.resolveBase { [weak self] base in
+            guard let self else { return }
+            guard let base else {
+                DispatchQueue.main.async { self.statusText = "删除失败：没有可用的服务器地址" }
+                return
+            }
+            SBUploader.shared.delete(id: f.id, removeFile: true, via: base) { [weak self] result in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    switch result {
+                    case .success:
+                        self.remoteFiles.removeAll { $0.id == f.id }
+                        self.selectedIDs.remove(f.id)
+                        self.statusText = "已删除 \(f.name)"
+                    case .failure(let e):
+                        self.statusText = "删除失败：\(e.localizedDescription)"
+                    }
                 }
             }
         }
@@ -596,8 +614,22 @@ final class SBModel: ObservableObject {
         guard !batchDeleting else { return }
         let targets = selectedFiles
         guard !targets.isEmpty else { return }
-        guard let base = SBStore.candidates.first else { return }
 
+        // 批量删除也要先选出可用地址，否则手机用蜂窝网时整批全失败
+        SBUploader.shared.resolveBase { [weak self] resolved in
+            guard let self else { return }
+            guard let base = resolved else {
+                DispatchQueue.main.async {
+                    self.batchDeleting = false
+                    self.statusText = "删除失败：没有可用的服务器地址"
+                }
+                return
+            }
+            self.runBatchDelete(targets: targets, base: base)
+        }
+    }
+
+    private func runBatchDelete(targets: [SBUploader.RemoteFile], base: String) {
         batchDeleting = true
         var okCount = 0
         var failNames: [String] = []

@@ -174,7 +174,9 @@ final class SBUploader {
                 progress: @escaping (Double) -> Void,
                 completion: @escaping (Result<UploadResult, Error>) -> Void) {
 
-        let list = SBStore.candidates
+        // 小文件这条通道本身有「失败后换下一个地址」的逻辑，
+        // 这里只把顺序换掉：上次可用的排前面，手机走蜂窝网时少等一轮超时。
+        let list = orderedCandidates()
         guard !list.isEmpty else {
             completion(.failure(SBError.noCandidate))
             return
@@ -243,6 +245,7 @@ final class SBUploader {
                                status: "200", detail: "", ok: true))
                 let saved = obj["saved"] as? String ?? filename
                 let bytes = (obj["bytes"] as? NSNumber)?.int64Value ?? 0
+                self.rememberGood(base)
                 completion(.success(UploadResult(savedName: saved, bytes: bytes, viaLan: isLan)))
                 return
             }
@@ -258,6 +261,68 @@ final class SBUploader {
         }
         observers.append(observer)
         task.resume()
+    }
+
+    // MARK: - 地址选择
+
+    /// 上次验证可用的地址，优先使用，避免每次都先撞局域网超时
+    private static let kLastGoodBase = "sb_last_good_base"
+
+    /// 按「上次可用 → 局域网 → 公网」排序
+    ///
+    /// 之前多处直接用 candidates.first（永远是局域网），
+    /// 手机用 5G 时局域网必然超时，导致预览/删除/分块上传全部失败。
+    /// 现在统一走这个顺序，并且记住上次成功过的地址。
+    func orderedCandidates() -> [String] {
+        let all = SBStore.candidates
+        guard all.count > 1 else { return all }
+
+        let last = UserDefaults.standard.string(forKey: Self.kLastGoodBase) ?? ""
+        guard all.contains(last) else { return all }
+        return [last] + all.filter { $0 != last }
+    }
+
+    /// 记录某个地址可用
+    func rememberGood(_ base: String) {
+        UserDefaults.standard.set(base, forKey: Self.kLastGoodBase)
+    }
+
+    /// 依次尝试候选地址，返回第一个能连通的
+    ///
+    /// 每个地址单独算超时，局域网不通会很快失败（连接被拒/无路由），
+    /// 公网慢一点但能兜住。
+    func resolveBase(completion: @escaping (String?) -> Void) {
+        let list = orderedCandidates()
+        guard !list.isEmpty else {
+            completion(nil)
+            return
+        }
+
+        func attempt(_ i: Int) {
+            guard i < list.count else {
+                completion(nil)
+                return
+            }
+            let base = list[i]
+            guard let url = URL(string: base + "/api/ping") else {
+                attempt(i + 1)
+                return
+            }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 8
+            req.setValue(SBStore.token, forHTTPHeaderField: "X-Token")
+
+            session.dataTask(with: req) { data, resp, err in
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if err == nil, code == 200 {
+                    self.rememberGood(base)
+                    completion(base)
+                } else {
+                    attempt(i + 1)
+                }
+            }.resume()
+        }
+        attempt(0)
     }
 
     private func dropObservers(uploadTask: URLSessionUploadTask) {
@@ -346,10 +411,36 @@ final class SBUploader {
 
         resetCancel()
 
-        guard let base = SBStore.candidates.first else {
-            completion(.failure(SBError.noCandidate))
-            return
+        // 不要直接用 candidates.first（永远是局域网）。
+        // 手机用蜂窝网时局域网必然不通，这里先探一次可用地址。
+        resolveBase { [weak self] resolved in
+            guard let self else { return }
+            guard let base = resolved else {
+                completion(.failure(SBError.noCandidate))
+                return
+            }
+
+            // 到达这里说明已经探测过，用真实可用地址判断走哪条链路
+            let reallyLan = (base == SBStore.lan)
+            self.startChunkedTransfer(
+                base: base,
+                fileURL: fileURL,
+                filename: filename,
+                size: size,
+                isLan: reallyLan,
+                progress: progress,
+                completion: completion
+            )
         }
+    }
+
+    private func startChunkedTransfer(base: String,
+                                      fileURL: URL,
+                                      filename: String,
+                                      size: Int64,
+                                      isLan: Bool,
+                                      progress: @escaping (Double) -> Void,
+                                      completion: @escaping (Result<UploadResult, Error>) -> Void) {
 
         let chunkBytes = Self.chunkSize(forLan: isLan)
         let total = Int((size + Int64(chunkBytes) - 1) / Int64(chunkBytes))
@@ -534,6 +625,7 @@ final class SBUploader {
                                status: "200", detail: "合并完成", ok: true))
                 let saved = obj["saved"] as? String ?? filename
                 let bytes = (obj["bytes"] as? NSNumber)?.int64Value ?? size
+                self.rememberGood(base)
                 completion(.success(UploadResult(savedName: saved, bytes: bytes, viaLan: isLan)))
                 return
             }
