@@ -13,6 +13,7 @@ struct UploadView: View {
     @State private var showFilePicker = false
     @State private var showCamera = false
     @State private var hasLoadedOnce = false
+    @State private var showClearHistory = false
 
     var body: some View {
         NavigationStack {
@@ -24,38 +25,17 @@ struct UploadView: View {
                     if !m.pickedFiles.isEmpty { pendingSection }
                     if m.uploading || !m.statusText.isEmpty { uploadStatusSection }
                     remoteSection
+                    historySection
                 }
             }
             .navigationTitle("上传")
             .scrollDismissesKeyboard(.interactively)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    if m.ready && !m.remoteFiles.isEmpty {
-                        Button {
-                            m.toggleSelecting()
-                        } label: {
-                            Text(m.selecting ? "完成" : "选择")
-                        }
-                    }
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        Task { await m.refreshRemote() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .disabled(m.loadingRemote || !m.ready)
-                }
-            }
             .onChange(of: photoItems) { items in
                 guard !items.isEmpty else { return }
                 m.loadPhotos(items)
                 photoItems = []
             }
             // 进页面就自动拉一次列表
-            //
-            // 拆 Tab 时漏了这个，导致每次启动都要手动点刷新才看得到文件。
-            // 只在第一次出现时拉，切 Tab 回来不重复请求。
             .task {
                 guard !hasLoadedOnce, m.ready else { return }
                 hasLoadedOnce = true
@@ -82,6 +62,12 @@ struct UploadView: View {
             } message: {
                 Text("这些文件会从电脑上一并删除，共 \(byteText(m.selectedBytes))，无法恢复。")
             }
+            .alert("清空传输历史？", isPresented: $showClearHistory) {
+                Button("清空", role: .destructive) { m.clearHistory() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("只清空本机记录，电脑上的文件不受影响。")
+            }
         }
     }
 
@@ -94,8 +80,7 @@ struct UploadView: View {
                 Button {
                     m.selectAll(m.remoteFiles)
                 } label: {
-                    Text(m.selectedIDs.count == m.remoteFiles.filter { $0.exists }.count
-                         && !m.selectedIDs.isEmpty ? "取消全选" : "全选")
+                    Text(m.allSelectableSelected ? "取消全选" : "全选")
                 }
                 .buttonStyle(.borderless)
 
@@ -225,8 +210,17 @@ struct UploadView: View {
     private var uploadStatusSection: some View {
         Section("进度") {
             if m.uploading {
-                ProgressView(value: m.progress) {
-                    Text(m.statusText).font(.footnote)
+                VStack(alignment: .leading, spacing: 6) {
+                    ProgressView(value: m.progress) {
+                        Text(m.statusText).font(.footnote)
+                    }
+                    Button(role: .destructive) {
+                        m.cancelUpload()
+                    } label: {
+                        Label("取消上传", systemImage: "xmark.circle")
+                            .font(.footnote)
+                    }
+                    .buttonStyle(.borderless)
                 }
             } else if !m.batchProgressText.isEmpty {
                 Text(m.batchProgressText).font(.footnote)
@@ -240,7 +234,49 @@ struct UploadView: View {
 
     private var remoteSection: some View {
         Section {
-            if m.loadingRemote {
+            // 选择和刷新放在这一节的顶部，紧挨着文件列表
+            if !m.remoteFiles.isEmpty {
+                HStack(spacing: 16) {
+                    if !m.loadingRemote {
+                        Button {
+                            Task { await m.refreshRemote() }
+                        } label: {
+                            Label("刷新", systemImage: "arrow.clockwise")
+                                .font(.footnote)
+                        }
+                        .buttonStyle(.borderless)
+                    } else {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("读取中…").font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Button {
+                        m.toggleSelecting()
+                    } label: {
+                        Label(m.selecting ? "完成" : "选择",
+                              systemImage: m.selecting ? "checkmark.circle" : "checklist")
+                            .font(.footnote)
+                    }
+                    .buttonStyle(.borderless)
+
+                    Spacer()
+
+                    if m.selecting {
+                        Button {
+                            m.selectAll(m.remoteFiles)
+                        } label: {
+                            Text(m.allSelectableSelected ? "取消全选" : "全选")
+                                .font(.footnote)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+
+            if m.loadingRemote && m.remoteFiles.isEmpty {
                 HStack { ProgressView(); Text("读取中…").font(.footnote) }
             } else if !m.remoteError.isEmpty {
                 Text(m.remoteError).font(.footnote).foregroundStyle(.red)
@@ -302,12 +338,53 @@ struct UploadView: View {
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
                 Text(m.selecting
-                     ? "勾选要删除的文件，下方操作条可全选或批量删除。"
-                     : "点眼睛预览或下载；点垃圾桶会连电脑上的文件一起删除。右上角「选择」可批量删除。")
+                     ? "勾选要删除的文件，底部操作条可批量删除。"
+                     : "点眼睛预览或下载；点垃圾桶会连电脑上的文件一起删除。")
                 if let t = m.remoteCacheTime {
                     Text("上次刷新：\(timeText(t))")
                 }
             }
+        }
+    }
+
+    // MARK: - 传输历史
+
+    private var historySection: some View {
+        Section {
+            if m.history.isEmpty {
+                Text("还没有传过东西").font(.footnote).foregroundStyle(.secondary)
+            } else {
+                ForEach(m.history.prefix(20)) { r in
+                    HStack(spacing: 10) {
+                        Image(systemName: r.success
+                              ? "arrow.up.circle.fill" : "exclamationmark.circle.fill")
+                            .foregroundStyle(r.success ? .green : .red)
+                            .frame(width: 20)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(r.name).font(.subheadline).lineLimit(1)
+                            Text("\(byteText(r.bytes)) · \(timeText(r.date))"
+                                 + " · \(r.viaLan ? "局域网" : "公网")"
+                                 + (r.note.isEmpty ? "" : " · \(r.note)"))
+                                .font(.caption).foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                    }
+                }
+                if m.history.count > 20 {
+                    Text("只显示最近 20 条，共 \(m.history.count) 条")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                Button(role: .destructive) {
+                    showClearHistory = true
+                } label: {
+                    Label("清空历史", systemImage: "trash")
+                }
+            }
+        } header: {
+            Text("传输历史（成功 \(m.historySuccessCount) · \(byteText(m.historyTotalBytes))）")
+        } footer: {
+            Text("记录只存在本机，卸载 App 会一起清掉。")
         }
     }
 }

@@ -92,6 +92,7 @@ final class SBModel: ObservableObject {
     init() {
         reloadConfig()
         restoreCheckStatus()
+        reloadHistory()
     }
 
     // MARK: - 检测结果持久化
@@ -304,26 +305,103 @@ final class SBModel: ObservableObject {
                 return
             }
             let f = list[idx]
+            let isLan = !SBStore.lan.isEmpty
+            let big = f.bytes > SBUploader.chunkThreshold
+
             DispatchQueue.main.async {
-                self.statusText = "上传中 \(idx + 1)/\(list.count)：\(f.name)"
+                self.statusText = big
+                    ? "分块上传 \(idx + 1)/\(list.count)：\(f.name)"
+                    : "上传中 \(idx + 1)/\(list.count)：\(f.name)"
             }
-            SBUploader.shared.upload(fileURL: f.url, filename: f.name, progress: { [weak self] p in
+
+            let onProgress: (Double) -> Void = { [weak self] p in
                 let overall = total > 0
                     ? (Double(sentBefore) + p * Double(f.bytes)) / Double(total)
                     : p
                 DispatchQueue.main.async { self?.progress = overall }
-            }, completion: { [weak self] result in
-                if case .failure(let e) = result {
+            }
+
+            let onDone: (Result<SBUploader.UploadResult, Error>) -> Void = { [weak self] result in
+                // 记一笔本地上传历史，成功失败都留痕
+                switch result {
+                case .success(let r):
+                    SBUploader.shared.addRecord(SBUploader.Record(
+                        name: r.savedName,
+                        bytes: r.bytes,
+                        date: Date(),
+                        viaLan: r.viaLan,
+                        success: true,
+                        note: big ? "分块" : "直传"
+                    ))
+                case .failure(let e):
+                    SBUploader.shared.addRecord(SBUploader.Record(
+                        name: f.name,
+                        bytes: f.bytes,
+                        date: Date(),
+                        viaLan: isLan,
+                        success: false,
+                        note: e.localizedDescription
+                    ))
                     DispatchQueue.main.async {
                         self?.statusText = "\(f.name) 失败：\(e.localizedDescription)"
                     }
                 }
+                DispatchQueue.main.async { self?.reloadHistory() }
+
                 sentBefore += f.bytes
                 try? FileManager.default.removeItem(at: f.url)
                 next(idx + 1)
-            })
+            }
+
+            // 大文件走分块（支持断点续传），小文件走一次性裸字节
+            if big {
+                SBUploader.shared.uploadChunked(
+                    fileURL: f.url,
+                    filename: f.name,
+                    size: f.bytes,
+                    isLan: isLan,
+                    progress: onProgress,
+                    completion: onDone
+                )
+            } else {
+                SBUploader.shared.upload(
+                    fileURL: f.url,
+                    filename: f.name,
+                    progress: onProgress,
+                    completion: onDone
+                )
+            }
         }
         next(0)
+    }
+
+    /// 取消上传
+    func cancelUpload() {
+        SBUploader.shared.cancelUpload()
+        uploading = false
+        progress = 0
+        statusText = "已取消"
+    }
+
+    // MARK: - 传输历史
+
+    @Published var history: [SBUploader.Record] = []
+
+    func reloadHistory() {
+        history = SBUploader.shared.loadRecords()
+    }
+
+    func clearHistory() {
+        SBUploader.shared.clearRecords()
+        history = []
+    }
+
+    var historySuccessCount: Int {
+        history.filter { $0.success }.count
+    }
+
+    var historyTotalBytes: Int64 {
+        history.filter { $0.success }.reduce(0) { $0 + $1.bytes }
     }
 
     // MARK: - 已收文件
@@ -502,6 +580,12 @@ final class SBModel: ObservableObject {
         } else {
             selectedIDs = Set(ids)
         }
+    }
+
+    /// 是否已经全选（用于切换「全选 / 取消全选」文案）
+    var allSelectableSelected: Bool {
+        let ids = remoteFiles.filter { $0.exists }.map { $0.id }
+        return !ids.isEmpty && selectedIDs.count == ids.count
     }
 
     /// 批量删除

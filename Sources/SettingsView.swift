@@ -25,7 +25,8 @@ struct SettingsView: View {
                     Spacer()
                     Button("收起键盘") { focused = nil }
                 }
-                // 三横线菜单：给后续功能留位置，现在只有诊断信息
+                // 右上角圆形小菜单：比裸三横线更贴合 iOS 风格，
+                // 也方便后续往里面加条目
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Menu {
                         Button {
@@ -34,7 +35,14 @@ struct SettingsView: View {
                             Label("诊断信息", systemImage: "stethoscope")
                         }
                     } label: {
-                        Image(systemName: "line.3.horizontal")
+                        ZStack {
+                            Circle()
+                                .fill(Color(.secondarySystemFill))
+                                .frame(width: 30, height: 30)
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.primary)
+                        }
                     }
                 }
             }

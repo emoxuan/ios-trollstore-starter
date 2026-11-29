@@ -264,6 +264,282 @@ final class SBUploader {
         observers.removeAll { $0.task === uploadTask }
     }
 
+    // MARK: - 分块上传（大文件 + 断点续传）
+
+    /// 超过这个大小改走分块
+    ///
+    /// 小文件走一次性裸字节通道更省事；大文件必须分块，
+    /// 否则公网会被 Cloudflare 的 100MB / 100 秒限制拦下，
+    /// 而且断了只能从头再来。
+    static let chunkThreshold: Int64 = 8 * 1024 * 1024
+
+    /// 分块大小：局域网快、公网小（要在 100 秒内传完一块）
+    static func chunkSize(forLan isLan: Bool) -> Int {
+        isLan ? 4 * 1024 * 1024 : 1 * 1024 * 1024
+    }
+
+    // 取消标记
+    private var cancelFlag = false
+    private let cancelLock = NSLock()
+
+    /// 取消当前上传
+    func cancelUpload() {
+        cancelLock.lock()
+        cancelFlag = true
+        cancelLock.unlock()
+        session.getAllTasks { tasks in
+            tasks.forEach { $0.cancel() }
+        }
+    }
+
+    private func resetCancel() {
+        cancelLock.lock()
+        cancelFlag = false
+        cancelLock.unlock()
+    }
+
+    private var isCancelled: Bool {
+        cancelLock.lock()
+        defer { cancelLock.unlock() }
+        return cancelFlag
+    }
+
+    // 分块会话缓存：key = "文件名|字节数"
+    private static let chunkSessionsKey = "sb_chunk_sessions"
+
+    private struct ChunkSession: Codable {
+        let uploadId: String
+        let name: String
+        let size: Int64
+        var sent: [Int]
+    }
+
+    private func loadSessions() -> [String: ChunkSession] {
+        guard let d = UserDefaults.standard.data(forKey: Self.chunkSessionsKey),
+              let m = try? JSONDecoder().decode([String: ChunkSession].self, from: d)
+        else { return [:] }
+        return m
+    }
+
+    private func saveSessions(_ m: [String: ChunkSession]) {
+        if let d = try? JSONEncoder().encode(m) {
+            UserDefaults.standard.set(d, forKey: Self.chunkSessionsKey)
+        }
+    }
+
+    /// 清掉所有分块会话记录（服务端残留由电脑端自行清理）
+    func clearChunkSessions() {
+        UserDefaults.standard.removeObject(forKey: Self.chunkSessionsKey)
+    }
+
+    /// 分块上传
+    ///
+    /// 断点续传的实现：把「已成功发送的块序号」存在本机，
+    /// 同一文件（同名同大小）再次上传时从断点继续。
+    /// 服务端的块文件按 uploadId 落盘，重发同一块是幂等的。
+    func uploadChunked(fileURL: URL,
+                       filename: String,
+                       size: Int64,
+                       isLan: Bool,
+                       progress: @escaping (Double) -> Void,
+                       completion: @escaping (Result<UploadResult, Error>) -> Void) {
+
+        resetCancel()
+
+        guard let base = SBStore.candidates.first else {
+            completion(.failure(SBError.noCandidate))
+            return
+        }
+
+        let chunkBytes = Self.chunkSize(forLan: isLan)
+        let total = Int((size + Int64(chunkBytes) - 1) / Int64(chunkBytes))
+        guard total > 0 else {
+            completion(.failure(SBError.serverRejected(0, "文件为空")))
+            return
+        }
+
+        // 找可复用的会话
+        let key = "\(filename)|\(size)"
+        var sessions = loadSessions()
+        var session: ChunkSession
+        if let old = sessions[key], old.size == size {
+            session = old
+        } else {
+            session = ChunkSession(uploadId: UUID().uuidString.replacingOccurrences(of: "-", with: ""),
+                                   name: filename, size: size, sent: [])
+        }
+        var sentSet = Set(session.sent.filter { $0 >= 0 && $0 < total })
+
+        // 已经全部传过（上次卡在合并那一步），直接合并
+        if sentSet.count == total {
+            finishChunks(base: base, session: session, filename: filename,
+                         size: size, isLan: isLan, completion: completion)
+            return
+        }
+
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+            completion(.failure(SBError.serverRejected(0, "读不到文件")))
+            return
+        }
+
+        var index = 0
+        var retried = 0
+
+        func cleanup() {
+            try? handle.close()
+        }
+
+        func next() {
+            if isCancelled {
+                cleanup()
+                completion(.failure(SBError.network("已取消")))
+                return
+            }
+            // 跳过已发送的块
+            while index < total, sentSet.contains(index) { index += 1 }
+            if index >= total {
+                cleanup()
+                sessions[key] = session
+                saveSessions(sessions)
+                finishChunks(base: base, session: session, filename: filename,
+                             size: size, isLan: isLan, completion: completion)
+                return
+            }
+
+            let i = index
+            let offset = UInt64(i) * UInt64(chunkBytes)
+            let len = min(chunkBytes, Int(size - Int64(offset)))
+            try? handle.seek(toOffset: offset)
+            guard let data = try? handle.read(upToCount: len), !data.isEmpty else {
+                cleanup()
+                completion(.failure(SBError.serverRejected(0, "读取第 \(i + 1) 块失败")))
+                return
+            }
+
+            guard var comps = URLComponents(string: base + "/api/chunk") else {
+                cleanup()
+                completion(.failure(SBError.serverRejected(0, "地址无效")))
+                return
+            }
+            comps.queryItems = [
+                URLQueryItem(name: "uploadId", value: session.uploadId),
+                URLQueryItem(name: "name", value: filename),
+                URLQueryItem(name: "index", value: "\(i)"),
+                URLQueryItem(name: "total", value: "\(total)")
+            ]
+            guard let url = comps.url else {
+                cleanup()
+                completion(.failure(SBError.serverRejected(0, "地址无效")))
+                return
+            }
+
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 120
+            req.setValue(SBStore.token, forHTTPHeaderField: "X-Token")
+            req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+            req.httpBody = data
+
+            URLSession.shared.dataTask(with: req) { respData, resp, err in                if self.isCancelled {
+                    cleanup()
+                    completion(.failure(SBError.network("已取消")))
+                    return
+                }
+
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let ok = code == 200 && (respData.flatMap {
+                    try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+                }?["ok"] as? Bool ?? false) == true
+
+                if ok {
+                    sentSet.insert(i)
+                    session.sent = Array(sentSet)
+                    sessions[key] = session
+                    saveSessions(sessions)
+                    retried = 0
+                    index += 1
+                    let done = Double(sentSet.count) / Double(total)
+                    DispatchQueue.main.async { progress(done) }
+                    next()
+                    return
+                }
+
+                // 失败重试 2 次，仍不行就报错
+                if retried < 2 {
+                    retried += 1
+                    let msg = err != nil
+                        ? Self.describe(err! as NSError)
+                        : "HTTP \(code)"
+                    self.log(Trace(time: Date(), method: "POST", url: url.absoluteString,
+                                   status: "重试", detail: msg, ok: false))
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { next() }
+                    return
+                }
+
+                cleanup()
+                let body = respData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                completion(.failure(SBError.serverRejected(
+                    code, "第 \(i + 1)/\(total) 块失败 \(body.prefix(80))")))
+            }.resume()
+        }
+
+        next()
+    }
+
+    /// 所有块到齐，让服务端合并
+    private func finishChunks(base: String,
+                              session: ChunkSession,
+                              filename: String,
+                              size: Int64,
+                              isLan: Bool,
+                              completion: @escaping (Result<UploadResult, Error>) -> Void) {
+        guard var comps = URLComponents(string: base + "/api/chunk/complete") else {
+            completion(.failure(SBError.serverRejected(0, "地址无效")))
+            return
+        }
+        comps.queryItems = [URLQueryItem(name: "uploadId", value: session.uploadId)]
+        guard let url = comps.url else {
+            completion(.failure(SBError.serverRejected(0, "地址无效")))
+            return
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 300      // 合并大文件要时间
+        req.setValue(SBStore.token, forHTTPHeaderField: "X-Token")
+        req.setValue("0", forHTTPHeaderField: "Content-Length")
+
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+            guard let self else { return }
+            if let e = err as NSError? {
+                completion(.failure(SBError.network(Self.describe(e))))
+                return
+            }
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let body = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+
+            if code == 200, let d = data,
+               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               (obj["ok"] as? Bool) == true {
+                // 合并成功，清掉这个会话，下次同名文件从头开始
+                var sessions = self.loadSessions()
+                sessions.removeValue(forKey: "\(filename)|\(size)")
+                self.saveSessions(sessions)
+
+                self.log(Trace(time: Date(), method: "POST", url: url.absoluteString,
+                               status: "200", detail: "合并完成", ok: true))
+                let saved = obj["saved"] as? String ?? filename
+                let bytes = (obj["bytes"] as? NSNumber)?.int64Value ?? size
+                completion(.success(UploadResult(savedName: saved, bytes: bytes, viaLan: isLan)))
+                return
+            }
+
+            self.log(Trace(time: Date(), method: "POST", url: url.absoluteString,
+                           status: "\(code)", detail: String(body.prefix(120)), ok: false))
+            completion(.failure(SBError.serverRejected(code, "合并失败：\(body.prefix(100))")))
+        }.resume()
+    }
+
     // MARK: - 文件列表
 
     /// 服务端返回的文件条目
