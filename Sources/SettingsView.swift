@@ -25,12 +25,16 @@ struct SettingsView: View {
                     Spacer()
                     Button("收起键盘") { focused = nil }
                 }
-                // 诊断信息放回右上角，配置页主界面只留日常操作
+                // 三横线菜单：给后续功能留位置，现在只有诊断信息
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        m.showDiagnostics = true
+                    Menu {
+                        Button {
+                            m.showDiagnostics = true
+                        } label: {
+                            Label("诊断信息", systemImage: "stethoscope")
+                        }
                     } label: {
-                        Image(systemName: "stethoscope")
+                        Image(systemName: "line.3.horizontal")
                     }
                 }
             }
