@@ -33,6 +33,10 @@ jobs:
     steps:
       - name: 检出代码
         uses: actions/checkout@v6
+        with:
+          # 生成更新日志要和上一个 tag 对比，浅克隆拿不到历史
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: 显示环境
         run: |
@@ -245,6 +249,55 @@ jobs:
           echo "--- IPA 内是否含 appex ---"
           unzip -Z1 "$RUNNER_TEMP/$IPA_NAME" | grep -i "appex" | head -5 || echo "⚠️ IPA 里没找到 appex"
 
+      # 从 git 提交历史生成更新日志，供 Release 正文使用
+      - name: 生成更新日志
+        run: |
+          set -euo pipefail
+
+          # 找上一个 tag 作为对比起点；没有就用最近 20 条提交
+          PREV_TAG=$(git describe --tags --abbrev=0 --match 'ShareBridge-*' 2>/dev/null || true)
+          if [ -n "$PREV_TAG" ]; then
+            echo "对比起点: $PREV_TAG"
+            RANGE="${PREV_TAG}..HEAD"
+          else
+            echo "没有历史 tag，使用最近 20 条提交"
+            RANGE="HEAD~20..HEAD"
+          fi
+
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          : > "$NOTES_FILE"
+
+          {
+            echo "## 这版改了什么"
+            echo ""
+            git log --no-merges --pretty=format:'- %s' "$RANGE" 2>/dev/null || echo "- (无提交信息)"
+            echo ""
+            echo ""
+            echo "## 详细信息"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| 版本 | \`${ARTIFACT_NAME}\` |"
+            echo "| 提交 | \`${GITHUB_SHA}\` |"
+            echo "| 构建 | [查看运行日志](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) |"
+            echo ""
+            echo "## 安装说明"
+            echo ""
+            echo "未签名 IPA，用 TrollStore 安装。"
+            echo ""
+            echo "**建议先卸载旧版再装**，覆盖安装偶尔会导致分享扩展注册不上。"
+            echo ""
+            echo "装好打开 App："
+            echo ""
+            echo "1. 填服务器地址和令牌，点保存"
+            echo "2. 点「检测连接」，系统问本地网络权限时选「允许」"
+            echo "3. 看到绿勾后，分享扩展会自动读到同一份配置，不用再填"
+          } >> "$NOTES_FILE"
+
+          echo "--- 生成的内容 ---"
+          cat "$NOTES_FILE"
+          echo "NOTES_FILE=$NOTES_FILE" >> "$GITHUB_ENV"
+
       - name: 上传 IPA
         uses: actions/upload-artifact@v7
         with:
@@ -261,14 +314,7 @@ jobs:
         with:
           tag_name: ${{ env.ARTIFACT_NAME }}
           name: ${{ env.ARTIFACT_NAME }}
-          body: |
-            未签名 IPA，用 TrollStore 安装。
-
-            - 版本：${{ env.ARTIFACT_NAME }}
-            - 提交：${{ github.sha }}
-            - 构建时间：${{ github.event.repository.updated_at }}
-
-            **安装前请先卸载旧版本**，覆盖安装可能导致分享扩展不生效。
+          body_path: ${{ env.NOTES_FILE }}
           files: ${{ runner.temp }}/${{ env.IPA_NAME }}
           fail_on_unmatched_files: true
           draft: false
