@@ -34,7 +34,7 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: ShareBridge
-        CFBundleShortVersionString: "2.1.2"
+        CFBundleShortVersionString: "2.1.3"
         CFBundleVersion: "1"
         UILaunchScreen:
           UIColorName: ""
@@ -48,13 +48,16 @@ targets:
           NSAllowsLocalNetworking: true
     entitlements:
       path: Entitlements/ShareBridge.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.example.sharebridge
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.sharebridge
         PRODUCT_NAME: ShareBridge
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "2.1.2"
+        MARKETING_VERSION: "2.1.3"
         CURRENT_PROJECT_VERSION: "1"
 
   # ---------- 分享扩展 ----------
@@ -71,7 +74,7 @@ targets:
       path: ShareExtension/Info.plist
       properties:
         CFBundleDisplayName: 传到ShareBridge
-        CFBundleShortVersionString: "2.1.2"
+        CFBundleShortVersionString: "2.1.3"
         CFBundleVersion: "1"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.share-services

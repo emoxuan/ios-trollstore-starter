@@ -138,6 +138,17 @@ jobs:
           EXT_ENT="Entitlements/ShareExtension.entitlements"
           for f in "$MAIN_ENT" "$EXT_ENT"; do
             [ -f "$f" ] || { echo "::error::缺少 $f"; exit 1; }
+            echo "--- $f 内容 ---"
+            cat "$f"
+            # 主 App 和扩展必须都含 application-groups，缺一个就会容器隔离
+            if ! grep -q 'application-groups' "$f"; then
+              echo "::error::$f 缺少 application-groups，App Group 不会共享"
+              exit 1
+            fi
+            if ! grep -q 'group.com.example.sharebridge' "$f"; then
+              echo "::error::$f 里的 group 标识符不对"
+              exit 1
+            fi
           done
 
           echo "--- 主 App 注入 ---"
