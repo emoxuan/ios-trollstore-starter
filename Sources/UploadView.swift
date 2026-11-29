@@ -292,7 +292,8 @@ struct UploadView: View {
                             Image(systemName: m.selectedIDs.contains(f.id)
                                   ? "checkmark.circle.fill" : "circle")
                                 .foregroundStyle(m.selectedIDs.contains(f.id)
-                                                 ? .blue : (f.exists ? .secondary : .gray))
+                                                 ? Color.blue
+                                                 : (f.exists ? Color.secondary : Color.gray))
                                 .frame(width: 22)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(f.name).font(.subheadline).lineLimit(1)
@@ -305,13 +306,13 @@ struct UploadView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .foregroundStyle(f.exists ? .primary : .secondary)
+                    .foregroundStyle(f.exists ? Color.primary : Color.secondary)
                 }
             } else {
                 ForEach(m.remoteFiles) { f in
                     HStack {
                         Image(systemName: iconFor(f.name))
-                            .foregroundStyle(f.exists ? .blue : .gray)
+                            .foregroundStyle(f.exists ? Color.blue : Color.gray)
                             .frame(width: 22)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(f.name).font(.subheadline).lineLimit(1)
@@ -358,7 +359,7 @@ struct UploadView: View {
                     HStack(spacing: 10) {
                         Image(systemName: r.success
                               ? "arrow.up.circle.fill" : "exclamationmark.circle.fill")
-                            .foregroundStyle(r.success ? .green : .red)
+                            .foregroundStyle(r.success ? Color.green : Color.red)
                             .frame(width: 20)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(r.name).font(.subheadline).lineLimit(1)
