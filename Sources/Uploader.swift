@@ -459,7 +459,7 @@ final class SBUploader {
                     sentSet.insert(i)
                     session.sent = Array(sentSet)
                     sessions[key] = session
-                    saveSessions(sessions)
+                    self.saveSessions(sessions)
                     retried = 0
                     index += 1
                     let done = Double(sentSet.count) / Double(total)
