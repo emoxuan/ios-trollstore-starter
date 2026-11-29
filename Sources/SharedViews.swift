@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import QuickLook
+import AVKit
 import UniformTypeIdentifiers
 
 // MARK: - 模型
@@ -14,7 +15,10 @@ struct PickedFile: Identifiable {
 
 struct PreviewItem: Identifiable {
     let id = UUID()
+    /// 本地文件（图片、文档等已下载的内容）
     let url: URL
+    /// 远程直链（视频用，支持 Range 边下边播，不落地）
+    var remoteURL: URL? = nil
     let name: String
 }
 
@@ -62,15 +66,29 @@ struct FilePreviewSheet: View {
     let item: PreviewItem
     @Environment(\.dismiss) private var dismiss
 
+    private var ext: String {
+        (item.name as NSString).pathExtension.lowercased()
+    }
+
     private var isImage: Bool {
-        ["jpg", "jpeg", "png", "heic", "gif", "webp"]
-            .contains((item.name as NSString).pathExtension.lowercased())
+        ["jpg", "jpeg", "png", "heic", "gif", "webp"].contains(ext)
+    }
+
+    private var isVideo: Bool {
+        ["mov", "mp4", "m4v", "avi", "mkv"].contains(ext)
+    }
+
+    /// 视频优先用远程直链（边下边播），没有再退回本地文件
+    private var videoURL: URL? {
+        item.remoteURL ?? (isVideo ? item.url : nil)
     }
 
     var body: some View {
         NavigationStack {
             Group {
-                if isImage, let ui = UIImage(contentsOfFile: item.url.path) {
+                if isVideo, let vurl = videoURL {
+                    VideoPlayerView(url: vurl, title: item.name)
+                } else if isImage, let ui = UIImage(contentsOfFile: item.url.path) {
                     ImagePreview(image: ui)
                 } else {
                     EmbeddedQuickLook(url: item.url)
@@ -90,6 +108,90 @@ struct FilePreviewSheet: View {
                 }
             }
         }
+    }
+}
+
+/// 视频播放器
+///
+/// 用 AVPlayerViewController 而不是 QuickLook：
+/// QuickLook 预览视频时没有传输控制条，不能拖动进度。
+///
+/// 直接喂远程 URL，靠服务端的 Range 支持边下边播，
+/// 893 MB 的视频也不用等它整个下载完。
+struct VideoPlayerView: View {
+    let url: URL
+    let title: String
+
+    @State private var player: AVPlayer?
+    @State private var failed = false
+
+    var body: some View {
+        Group {
+            if failed {
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 40))
+                        .foregroundStyle(.orange)
+                    Text("无法播放")
+                        .font(.headline)
+                    Text("可能是格式不支持，或网络中断")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } else if let player {
+                AVPlayerControllerRepresentable(player: player)
+                    .ignoresSafeArea(edges: .bottom)
+            } else {
+                ProgressView("准备中…")
+            }
+        }
+        .onAppear(perform: setup)
+        .onDisappear {
+            player?.pause()
+            player = nil
+        }
+    }
+
+    private func setup() {
+        guard player == nil else { return }
+
+        // 令牌放在请求头里，AVPlayer 每次 Range 请求都会带上
+        let asset = AVURLAsset(url: url, options: [
+            "AVURLAssetHTTPHeaderFieldsKey": ["X-Token": SBStore.token]
+        ])
+
+        // 先探一下能不能播，避免黑屏没提示
+        asset.loadValuesAsynchronously(forKeys: ["playable", "duration"]) { [weak asset] in
+            DispatchQueue.main.async {
+                guard let asset else { return }
+                var err: NSError?
+                let status = asset.statusOfValue(forKey: "playable", error: &err)
+                if status == .failed || !asset.isPlayable {
+                    failed = true
+                    return
+                }
+                let p = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+                p.allowsExternalPlayback = true
+                player = p
+                p.play()
+            }
+        }
+    }
+}
+
+struct AVPlayerControllerRepresentable: UIViewControllerRepresentable {
+    let player: AVPlayer
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let c = AVPlayerViewController()
+        c.player = player
+        c.showsPlaybackControls = true      // ← 这就是进度条、快进、后退
+        c.allowsPictureInPicturePlayback = true
+        c.entersFullScreenWhenPlaybackBegins = true
+        return c
+    }
+    func updateUIViewController(_ vc: AVPlayerViewController, context: Context) {
+        if vc.player !== player { vc.player = player }
     }
 }
 

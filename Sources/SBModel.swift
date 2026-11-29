@@ -368,11 +368,26 @@ final class SBModel: ObservableObject {
         loadingRemote = false
     }
 
-    /// 查看：先下载到本地再预览
+    /// 查看文件
+    ///
+    /// 视频不下载，直接把带令牌的直链交给播放器边下边播——
+    /// 服务端支持 Range（实测 206 + Accept-Ranges），
+    /// 893 MB 的视频也能拖进度条，不用先等整个文件下完。
+    /// 其他类型仍先下载到本地再打开。
     func openRemote(_ f: SBUploader.RemoteFile) {
         guard let base = SBStore.candidates.first,
               let url = SBUploader.shared.fileURL(id: f.id, via: base) else {
             statusText = "无法生成下载链接"
+            return
+        }
+
+        let ext = (f.name as NSString).pathExtension.lowercased()
+        let isVideo = ["mov", "mp4", "m4v", "avi", "mkv"].contains(ext)
+
+        if isVideo {
+            // 直链里已经带 token，播放器不需要额外下载
+            statusText = ""
+            previewItem = PreviewItem(url: url, remoteURL: url, name: f.name)
             return
         }
 
