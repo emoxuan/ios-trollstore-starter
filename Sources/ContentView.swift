@@ -39,6 +39,13 @@ struct ContentView: View {
     @State private var pendingDelete: SBUploader.RemoteFile?
     @State private var showDiagnostics = false
 
+    // 更新检查
+    @State private var checkingUpdate = false
+    @State private var updateInfo: SBUpdater.UpdateInfo?
+    @State private var showUpdateAlert = false
+    @State private var updateAlertTitle = ""
+    @State private var updateAlertMessage = ""
+
     @FocusState private var focused: Field?
     enum Field: Hashable { case lan, wan, token }
 
@@ -56,6 +63,7 @@ struct ContentView: View {
                     if uploading || !statusText.isEmpty { uploadStatusSection }
                     remoteSection
                 }
+                aboutSection
             }
             .navigationTitle("ShareBridge")
             .scrollDismissesKeyboard(.interactively)
@@ -67,6 +75,11 @@ struct ContentView: View {
                             Task { await refreshRemote() }
                         } label: {
                             Label("刷新已收文件", systemImage: "arrow.clockwise")
+                        }
+                        Button {
+                            checkUpdate()
+                        } label: {
+                            Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
                         }
                         Button {
                             showDiagnostics = true
@@ -115,6 +128,19 @@ struct ContentView: View {
                 Button("取消", role: .cancel) { pendingDelete = nil }
             } message: { item in
                 Text("「\(item.name)」会从电脑上一并删除，无法恢复。")
+            }
+            .alert(updateAlertTitle, isPresented: $showUpdateAlert) {
+                if let info = updateInfo, info.isNewer {
+                    Button("用 TrollStore 安装") { installUpdate(info) }
+                    Button("打开 Release 页面") {
+                        SBUpdater.shared.openReleasePage(info.releasePage)
+                    }
+                    Button("以后再说", role: .cancel) {}
+                } else {
+                    Button("好", role: .cancel) {}
+                }
+            } message: {
+                Text(updateAlertMessage)
             }
         }
     }
@@ -322,6 +348,100 @@ struct ContentView: View {
             Text("电脑上的文件（\(remoteFiles.count)）")
         } footer: {
             Text("点眼睛图标在手机上预览或下载；点垃圾桶会连电脑上的文件一起删除。")
+        }
+    }
+
+    // MARK: - 关于与更新
+
+    private var aboutSection: some View {
+        Section {
+            LabeledContent("当前版本", value: SBUpdater.currentVersionFull)
+
+            Button {
+                checkUpdate()
+            } label: {
+                HStack {
+                    Image(systemName: checkingUpdate
+                          ? "hourglass" : "arrow.triangle.2.circlepath")
+                    Text(checkingUpdate ? "检查中…" : "检查更新")
+                }
+            }
+            .disabled(checkingUpdate)
+
+            if let info = updateInfo {
+                if info.isNewer {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("有新版本 \(info.latestVersion)").font(.footnote).bold()
+                            .foregroundStyle(.blue)
+                        if !info.notes.isEmpty {
+                            Text(info.notes)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(6)
+                        }
+                    }
+                    Button("用 TrollStore 安装 \(info.latestVersion)") {
+                        installUpdate(info)
+                    }
+                    .bold()
+                } else {
+                    Text("已是最新版本").font(.footnote).foregroundStyle(.green)
+                }
+
+                Button("打开 Release 页面") {
+                    SBUpdater.shared.openReleasePage(info.releasePage)
+                }
+                .font(.footnote)
+            }
+        } header: {
+            Text("关于")
+        } footer: {
+            Text("「用 TrollStore 安装」会直接调起 TrollStore 覆盖安装，不需要先删除。")
+        }
+    }
+
+    private func checkUpdate() {
+        guard !checkingUpdate else { return }
+        focused = nil
+        checkingUpdate = true
+
+        SBUpdater.shared.check { result in
+            DispatchQueue.main.async {
+                self.checkingUpdate = false
+                switch result {
+                case .success(let info):
+                    self.updateInfo = info
+                    if info.isNewer {
+                        self.updateAlertTitle = "发现新版本 \(info.latestVersion)"
+                        self.updateAlertMessage = info.notes.isEmpty
+                            ? "当前 \(SBUpdater.currentVersion)，最新 \(info.latestVersion)。"
+                            : String(info.notes.prefix(400))
+                    } else {
+                        self.updateAlertTitle = "已是最新"
+                        self.updateAlertMessage = "当前版本 \(SBUpdater.currentVersionFull)"
+                    }
+                    self.showUpdateAlert = true
+                case .failure(let e):
+                    self.updateInfo = nil
+                    self.updateAlertTitle = "检查失败"
+                    self.updateAlertMessage = e.localizedDescription
+                    self.showUpdateAlert = true
+                }
+            }
+        }
+    }
+
+    private func installUpdate(_ info: SBUpdater.UpdateInfo) {
+        guard let ipa = info.ipaURL else {
+            // 拿不到 IPA 地址就退回浏览器
+            SBUpdater.shared.openReleasePage(info.releasePage)
+            return
+        }
+        let ok = SBUpdater.shared.installWithTrollStore(ipaURL: ipa)
+        if !ok {
+            // TrollStore 不在或 scheme 不可用
+            statusText = "无法调起 TrollStore，已打开下载页"
+            SBUpdater.shared.openReleasePage(info.releasePage)
         }
     }
 

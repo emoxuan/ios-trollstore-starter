@@ -34,7 +34,7 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: ShareBridge
-        CFBundleShortVersionString: "2.1.4"
+        CFBundleShortVersionString: "2.2.0"
         CFBundleVersion: "1"
         UILaunchScreen:
           UIColorName: ""
@@ -46,6 +46,9 @@ targets:
         # 允许 HTTP 连局域网 IP（iOS 17+ 默认禁止）
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        # 调起 TrollStore 覆盖安装需要声明这个 scheme，否则 canOpenURL 返回 false
+        LSApplicationQueriesSchemes:
+          - apple-magnifier
     entitlements:
       path: Entitlements/ShareBridge.entitlements
       properties:
@@ -57,7 +60,7 @@ targets:
         PRODUCT_NAME: ShareBridge
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "2.1.4"
+        MARKETING_VERSION: "2.2.0"
         CURRENT_PROJECT_VERSION: "1"
 
   # ---------- 分享扩展 ----------
@@ -74,7 +77,7 @@ targets:
       path: ShareExtension/Info.plist
       properties:
         CFBundleDisplayName: 传到ShareBridge
-        CFBundleShortVersionString: "2.1.4"
+        CFBundleShortVersionString: "2.2.0"
         CFBundleVersion: "1"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.share-services
