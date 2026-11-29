@@ -57,6 +57,19 @@ final class SBModel: ObservableObject {
     @Published var previewItem: PreviewItem?
     @Published var pendingDelete: SBUploader.RemoteFile?
 
+    // MARK: - 批量选择
+
+    /// 是否处于批量选择模式
+    @Published var selecting = false
+    /// 已勾选的条目 id
+    @Published var selectedIDs = Set<String>()
+    /// 批量删除确认
+    @Published var showBatchDeleteConfirm = false
+    /// 批量删除进行中
+    @Published var batchDeleting = false
+    /// 批量删除进度文案
+    @Published var batchProgressText = ""
+
     // MARK: - 更新
 
     @Published var checkingUpdate = false
@@ -448,12 +461,102 @@ final class SBModel: ObservableObject {
                 switch result {
                 case .success:
                     self?.remoteFiles.removeAll { $0.id == f.id }
+                    self?.selectedIDs.remove(f.id)
                     self?.statusText = "已删除 \(f.name)"
                 case .failure(let e):
                     self?.statusText = "删除失败：\(e.localizedDescription)"
                 }
             }
         }
+    }
+
+    // MARK: - 批量选择与删除
+
+    var selectedFiles: [SBUploader.RemoteFile] {
+        remoteFiles.filter { selectedIDs.contains($0.id) }
+    }
+
+    var selectedBytes: Int64 {
+        selectedFiles.reduce(0) { $0 + $1.size }
+    }
+
+    /// 进/出批量选择模式
+    func toggleSelecting() {
+        selecting.toggle()
+        if !selecting { selectedIDs.removeAll() }
+    }
+
+    func toggleSelect(_ f: SBUploader.RemoteFile) {
+        if selectedIDs.contains(f.id) {
+            selectedIDs.remove(f.id)
+        } else {
+            selectedIDs.insert(f.id)
+        }
+    }
+
+    func selectAll(_ files: [SBUploader.RemoteFile]) {
+        // 全选只勾「磁盘上还在」的，已移走的删了也没意义
+        let ids = files.filter { $0.exists }.map { $0.id }
+        if selectedIDs.count == ids.count {
+            selectedIDs.removeAll()
+        } else {
+            selectedIDs = Set(ids)
+        }
+    }
+
+    /// 批量删除
+    ///
+    /// 服务端只有单个删除接口，这里串行发起，避免同时开太多连接把
+    /// ThreadingHTTPServer 拖垮；每个结果独立统计，失败的不影响其余的。
+    func performBatchDelete() {
+        guard !batchDeleting else { return }
+        let targets = selectedFiles
+        guard !targets.isEmpty else { return }
+        guard let base = SBStore.candidates.first else { return }
+
+        batchDeleting = true
+        var okCount = 0
+        var failNames: [String] = []
+        var index = 0
+
+        func next() {
+            guard index < targets.count else {
+                DispatchQueue.main.async {
+                    self.batchDeleting = false
+                    self.batchProgressText = ""
+                    self.selectedIDs.removeAll()
+                    self.selecting = false
+                    if failNames.isEmpty {
+                        self.statusText = "已删除 \(okCount) 个文件"
+                    } else {
+                        self.statusText = "删除 \(okCount) 个成功，\(failNames.count) 个失败："
+                            + failNames.prefix(3).joined(separator: "、")
+                    }
+                }
+                return
+            }
+
+            let f = targets[index]
+            index += 1
+            DispatchQueue.main.async {
+                self.batchProgressText = "正在删除 \(index)/\(targets.count)：\(f.name)"
+            }
+
+            SBUploader.shared.delete(id: f.id, removeFile: true, via: base) { result in
+                switch result {
+                case .success:
+                    okCount += 1
+                    DispatchQueue.main.async {
+                        self.remoteFiles.removeAll { $0.id == f.id }
+                    }
+                case .failure:
+                    failNames.append(f.name)
+                }
+                next()
+            }
+        }
+
+        next()
     }
 
     // MARK: - 更新

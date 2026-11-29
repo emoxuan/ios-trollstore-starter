@@ -30,6 +30,15 @@ struct UploadView: View {
             .scrollDismissesKeyboard(.interactively)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
+                    if m.ready && !m.remoteFiles.isEmpty {
+                        Button {
+                            m.toggleSelecting()
+                        } label: {
+                            Text(m.selecting ? "完成" : "选择")
+                        }
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
                         Task { await m.refreshRemote() }
                     } label: {
@@ -60,6 +69,56 @@ struct UploadView: View {
             .sheet(isPresented: $showCamera) {
                 CameraPicker { img in m.saveTempImage(img) }
             }
+            .safeAreaInset(edge: .bottom) {
+                if m.selecting {
+                    batchBar
+                }
+            }
+            .alert("确认批量删除？", isPresented: $m.showBatchDeleteConfirm) {
+                Button("删除 \(m.selectedIDs.count) 个", role: .destructive) {
+                    m.performBatchDelete()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("这些文件会从电脑上一并删除，共 \(byteText(m.selectedBytes))，无法恢复。")
+            }
+        }
+    }
+
+    // MARK: - 批量操作条
+
+    private var batchBar: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 12) {
+                Button {
+                    m.selectAll(m.remoteFiles)
+                } label: {
+                    Text(m.selectedIDs.count == m.remoteFiles.filter { $0.exists }.count
+                         && !m.selectedIDs.isEmpty ? "取消全选" : "全选")
+                }
+                .buttonStyle(.borderless)
+
+                Spacer()
+
+                Text("已选 \(m.selectedIDs.count) 个 · \(byteText(m.selectedBytes))")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                Button(role: .destructive) {
+                    m.showBatchDeleteConfirm = true
+                } label: {
+                    Text(m.batchDeleting ? "删除中…" : "删除")
+                        .bold()
+                }
+                .buttonStyle(.borderless)
+                .disabled(m.selectedIDs.isEmpty || m.batchDeleting)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.bar)
         }
     }
 
@@ -169,6 +228,8 @@ struct UploadView: View {
                 ProgressView(value: m.progress) {
                     Text(m.statusText).font(.footnote)
                 }
+            } else if !m.batchProgressText.isEmpty {
+                Text(m.batchProgressText).font(.footnote)
             } else {
                 Text(m.statusText).font(.footnote)
             }
@@ -185,6 +246,31 @@ struct UploadView: View {
                 Text(m.remoteError).font(.footnote).foregroundStyle(.red)
             } else if m.remoteFiles.isEmpty {
                 Text("电脑上还没有收到的文件").font(.footnote).foregroundStyle(.secondary)
+            } else if m.selecting {
+                // 批量模式：整行可点，右侧显示勾选状态
+                ForEach(m.remoteFiles) { f in
+                    Button {
+                        if f.exists { m.toggleSelect(f) }
+                    } label: {
+                        HStack {
+                            Image(systemName: m.selectedIDs.contains(f.id)
+                                  ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(m.selectedIDs.contains(f.id)
+                                                 ? .blue : (f.exists ? .secondary : .gray))
+                                .frame(width: 22)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(f.name).font(.subheadline).lineLimit(1)
+                                Text("\(byteText(f.size)) · \(f.time)"
+                                     + (f.exists ? "" : " · 已移走"))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(f.exists ? .primary : .secondary)
+                }
             } else {
                 ForEach(m.remoteFiles) { f in
                     HStack {
@@ -215,7 +301,9 @@ struct UploadView: View {
             Text("电脑上的文件（\(m.remoteFiles.count)）")
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
-                Text("点眼睛预览或下载；点垃圾桶会连电脑上的文件一起删除。")
+                Text(m.selecting
+                     ? "勾选要删除的文件，下方操作条可全选或批量删除。"
+                     : "点眼睛预览或下载；点垃圾桶会连电脑上的文件一起删除。右上角「选择」可批量删除。")
                 if let t = m.remoteCacheTime {
                     Text("上次刷新：\(timeText(t))")
                 }
