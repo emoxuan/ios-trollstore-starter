@@ -25,6 +25,14 @@ struct SettingsView: View {
                     Spacer()
                     Button("收起键盘") { focused = nil }
                 }
+                // 诊断信息放回右上角，配置页主界面只留日常操作
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        m.showDiagnostics = true
+                    } label: {
+                        Image(systemName: "stethoscope")
+                    }
+                }
             }
         }
     }
@@ -172,8 +180,11 @@ struct SettingsView: View {
                 m.openRepository()
             } label: {
                 HStack {
-                    Image(systemName: "chevron.left.forwardslash.chevron.right")
-                        .font(.footnote)
+                    Image("GitHubMark")
+                        .renderingMode(.template)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 18, height: 18)
                     Text("在 GitHub 上查看")
                     Spacer()
                     Image(systemName: "arrow.up.right.square")
@@ -182,11 +193,6 @@ struct SettingsView: View {
                 }
             }
 
-            Button {
-                m.showDiagnostics = true
-            } label: {
-                Label("诊断信息", systemImage: "stethoscope")
-            }
         } header: {
             Text("关于")
         } footer: {

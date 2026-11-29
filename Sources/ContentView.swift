@@ -26,7 +26,18 @@ struct ContentView: View {
         .sheet(isPresented: $model.showDiagnostics) {
             DiagnosticsView(text: model.diagnosticText())
         }
-        .sheet(item: $model.previewItem) { item in
+        // 视频用 fullScreenCover：sheet 的卡片式呈现会让
+        // AVPlayerViewController 的视频图层合成异常，表现为有声无画。
+        .fullScreenCover(item: Binding(
+            get: { model.previewItem?.remoteURL != nil ? model.previewItem : nil },
+            set: { if $0 == nil { model.previewItem = nil } }
+        )) { item in
+            VideoPlayerScreen(item: item)
+        }
+        .sheet(item: Binding(
+            get: { model.previewItem?.remoteURL == nil ? model.previewItem : nil },
+            set: { if $0 == nil { model.previewItem = nil } }
+        )) { item in
             FilePreviewSheet(item: item)
         }
         .alert("确认删除？", isPresented: Binding(

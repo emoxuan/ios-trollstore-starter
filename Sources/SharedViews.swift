@@ -111,46 +111,95 @@ struct FilePreviewSheet: View {
     }
 }
 
+/// 全屏视频页
+///
+/// 视频单独用 fullScreenCover 呈现：sheet 的卡片式容器会干扰
+/// AVPlayerViewController 的视频图层合成，出现过有声无画。
+struct VideoPlayerScreen: View {
+    let item: PreviewItem
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let vurl = item.remoteURL {
+                    VideoPlayerView(url: vurl, title: item.name)
+                } else {
+                    VideoPlayerView(url: item.url, title: item.name)
+                }
+            }
+            .navigationTitle(item.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关闭") { dismiss() }.bold()
+                }
+            }
+            .toolbarBackground(.black, for: .navigationBar)
+            .toolbarColorScheme(.dark, for: .navigationBar)
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
 /// 视频播放器
 ///
 /// 用 AVPlayerViewController 而不是 QuickLook：
 /// QuickLook 预览视频时没有传输控制条，不能拖动进度。
 ///
-/// 直接喂远程 URL，靠服务端的 Range 支持边下边播，
-/// 893 MB 的视频也不用等它整个下载完。
+/// 直接喂远程 URL，靠服务端的 Range 支持边下边播。
 ///
-/// 注意：不要用 loadValuesAsynchronously 预探 playable，
-/// 那个 API 对远程 HTTP 资源经常不回调，表现就是一直卡在「准备中」。
-/// 改成直接创建播放器 + 轮询 item.status。
+/// 两个坑（上一版踩过）：
+///   1. 不要用 loadValuesAsynchronously 预探 playable，
+///      它对远程 HTTP 经常不回调，表现是永远「准备中」。
+///   2. 不要等 status 变 readyToPlay 才挂播放器视图。
+///      音频已经出声、画面却不出，就是因为控制器没被及时加进视图层级。
+///      现在创建播放器后立刻挂上，缓冲提示做成一层的浮层。
 struct VideoPlayerView: View {
     let url: URL
     let title: String
 
     @State private var player: AVPlayer?
-    @State private var statusText = "准备中…"
-    @State private var failed = false
+    @State private var buffering = true
+    @State private var errorText: String?
+    @State private var ticks = 0
     @State private var timer: Timer?
 
     var body: some View {
-        Group {
-            if failed {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            if let err = errorText {
                 VStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.system(size: 40))
                         .foregroundStyle(.orange)
-                    Text("无法播放")
-                        .font(.headline)
-                    Text(statusText)
+                    Text("无法播放").font(.headline).foregroundStyle(.white)
+                    Text(err)
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.white.opacity(0.7))
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 32)
                 }
             } else if let player {
+                // 播放器立刻上屏，不等任何状态
                 AVPlayerControllerRepresentable(player: player)
-                    .ignoresSafeArea(edges: .bottom)
+
+                // 缓冲提示浮在上层，不拦截触摸，控制条照常可用
+                if buffering {
+                    VStack(spacing: 10) {
+                        ProgressView().tint(.white)
+                        Text(ticks > 4 ? "缓冲中…" : "准备中…")
+                            .font(.footnote)
+                            .foregroundStyle(.white)
+                    }
+                    .padding(20)
+                    .background(.black.opacity(0.55))
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .allowsHitTesting(false)
+                }
             } else {
-                ProgressView(statusText)
+                ProgressView("准备中…").tint(.white)
             }
         }
         .onAppear(perform: setup)
@@ -160,37 +209,35 @@ struct VideoPlayerView: View {
     private func setup() {
         guard player == nil else { return }
 
-        // URL 里已经带 token，不需要额外请求头，
-        // 少一个失败点（AVURLAssetHTTPHeaderFieldsKey 是私有键，
-        // 部分系统版本不认，会让请求直接 401）
+        // URL 里已经带 token，不需要额外请求头
         let item = AVPlayerItem(url: url)
         let p = AVPlayer(playerItem: item)
         p.allowsExternalPlayback = true
         player = p
         p.play()
 
-        // 轮询状态：readyToPlay 就停，failed 就报错，超时 25 秒也报错
-        var ticks = 0
+        // 轮询状态只用来控制「缓冲提示」的显示与错误提示，
+        // 不影响播放器是否挂载
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { t in
             ticks += 1
             switch item.status {
             case .readyToPlay:
-                t.invalidate()
-                statusText = ""
+                buffering = false
             case .failed:
                 t.invalidate()
-                failed = true
-                statusText = item.error?.localizedDescription ?? "解码失败"
+                errorText = item.error?.localizedDescription ?? "解码失败"
             case .unknown:
-                statusText = "缓冲中…"
-                if ticks > 50 {   // 25 秒
+                if ticks > 40 {          // 20 秒
                     t.invalidate()
-                    failed = true
-                    statusText = "连接超时，检查服务端是否在运行、是否同一 Wi-Fi"
+                    errorText = "连接超时，检查电脑端是否运行、是否同一 Wi-Fi"
                 }
             @unknown default:
                 break
             }
+        }
+        // 滚动/手势期间也保持触发
+        if let timer {
+            RunLoop.main.add(timer, forMode: .common)
         }
     }
 
