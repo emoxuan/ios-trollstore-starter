@@ -28,10 +28,16 @@ final class SBModel: ObservableObject {
     @Published var savedToken = ""
 
     // MARK: - 连接检测
+    //
+    // 检测结果会存到 UserDefaults，重启 App 后还能看到上一次的结果，
+    // 不然每次打开都是「未检测」，用户得重新点一遍才知道通不通。
 
     @Published var lanStatus = "未检测"
     @Published var wanStatus = "未检测"
     @Published var checking = false
+
+    /// 上次检测时间，用于提示「这不是实时结果」
+    @Published var lastCheckTime: Date?
 
     // MARK: - 待上传
 
@@ -72,6 +78,37 @@ final class SBModel: ObservableObject {
 
     init() {
         reloadConfig()
+        restoreCheckStatus()
+    }
+
+    // MARK: - 检测结果持久化
+
+    private static let kLanStatus = "sb_lan_status"
+    private static let kWanStatus = "sb_wan_status"
+    private static let kCheckTime = "sb_check_time"
+
+    /// 把上次的检测结果读回来，避免每次启动都是「未检测」
+    private func restoreCheckStatus() {
+        let std = UserDefaults.standard
+        if let t = std.object(forKey: Self.kCheckTime) as? Date {
+            lastCheckTime = t
+            lanStatus = std.string(forKey: Self.kLanStatus) ?? "未检测"
+            wanStatus = std.string(forKey: Self.kWanStatus) ?? "未检测"
+        }
+    }
+
+    private func persistCheckStatus() {
+        let std = UserDefaults.standard
+        std.set(lanStatus, forKey: Self.kLanStatus)
+        std.set(wanStatus, forKey: Self.kWanStatus)
+        std.set(lastCheckTime ?? Date(), forKey: Self.kCheckTime)
+    }
+
+    private func clearPersistedCheckStatus() {
+        let std = UserDefaults.standard
+        std.removeObject(forKey: Self.kLanStatus)
+        std.removeObject(forKey: Self.kWanStatus)
+        std.removeObject(forKey: Self.kCheckTime)
     }
 
     // MARK: - 配置读写
@@ -106,8 +143,11 @@ final class SBModel: ObservableObject {
         if ok {
             reloadConfig()
             statusText = "配置已保存"
+            // 地址可能变了，旧的检测结果不再可信，一并清掉（含持久化的）
             lanStatus = "未检测"
             wanStatus = "未检测"
+            lastCheckTime = nil
+            clearPersistedCheckStatus()
             Task { await refreshRemote() }
         } else {
             statusText = "保存失败：地址格式不对"
@@ -118,6 +158,10 @@ final class SBModel: ObservableObject {
         SBStore.clearToken()
         reloadConfig()
         statusText = "令牌已清除"
+        lanStatus = "未检测"
+        wanStatus = "未检测"
+        lastCheckTime = nil
+        clearPersistedCheckStatus()
     }
 
     /// 输入框下方的「将保存为 …」预览
@@ -158,7 +202,10 @@ final class SBModel: ObservableObject {
         }
 
         group.notify(queue: .main) { [weak self] in
-            self?.checking = false
+            guard let self else { return }
+            self.checking = false
+            self.lastCheckTime = Date()
+            self.persistCheckStatus()
         }
     }
 
@@ -268,8 +315,37 @@ final class SBModel: ObservableObject {
 
     // MARK: - 已收文件
 
+    private static let kRemoteCache = "sb_remote_cache"
+    private static let kRemoteCacheTime = "sb_remote_cache_time"
+
+    /// 上次拉到的列表，冷启动时先显示这个再刷新
+    @Published var remoteCacheTime: Date?
+
+    private func saveRemoteCache(_ list: [SBUploader.RemoteFile]) {
+        guard let d = try? JSONEncoder().encode(list) else { return }
+        let std = UserDefaults.standard
+        std.set(d, forKey: Self.kRemoteCache)
+        std.set(Date(), forKey: Self.kRemoteCacheTime)
+        remoteCacheTime = Date()
+    }
+
+    private func loadRemoteCache() {
+        let std = UserDefaults.standard
+        guard let d = std.data(forKey: Self.kRemoteCache),
+              let list = try? JSONDecoder().decode([SBUploader.RemoteFile].self, from: d)
+        else { return }
+        // 缓存里的存在性标记可能过时，先都置为 unknown 视作 true，
+        // 拉到新数据后会被覆盖
+        remoteFiles = list
+        remoteCacheTime = std.object(forKey: Self.kRemoteCacheTime) as? Date
+    }
+
     func refreshRemote() async {
         guard ready else { return }
+
+        // 第一次进来且没有数据时，先用缓存撑一下，避免闪空白
+        if remoteFiles.isEmpty { loadRemoteCache() }
+
         loadingRemote = true
         remoteError = ""
 
@@ -281,6 +357,7 @@ final class SBModel: ObservableObject {
             switch result {
             case .success(let list):
                 remoteFiles = list
+                saveRemoteCache(list)
                 loadingRemote = false
                 return
             case .failure(let e):

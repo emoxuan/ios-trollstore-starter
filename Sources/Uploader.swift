@@ -266,7 +266,11 @@ final class SBUploader {
 
     // MARK: - 文件列表
 
-    struct RemoteFile: Identifiable {
+    /// 服务端返回的文件条目
+    ///
+    /// Codable 是为了缓存列表：冷启动时先显示上次的结果，
+    /// 拿到新数据再覆盖，避免每次打开都是空白。
+    struct RemoteFile: Identifiable, Codable {
         let id: String
         let name: String
         let size: Int64

@@ -135,10 +135,16 @@ struct SettingsView: View {
             if !m.savedWan.isEmpty {
                 LabeledContent("公网", value: m.wanStatus)
             }
+
+            if let t = m.lastCheckTime {
+                Text("上次检测：\(timeText(t))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         } header: {
             Text("连接检测")
         } footer: {
-            Text("首次点这个按钮时系统会询问本地网络权限，请选「允许」。分享扩展自己没有权限弹窗。")
+            Text("首次点这个按钮时系统会询问本地网络权限，请选「允许」。分享扩展自己没有权限弹窗。\n检测结果会记下来，重启 App 后仍可看到，但仅供参考——网络状态随时会变。")
         }
     }
 

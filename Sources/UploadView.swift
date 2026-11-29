@@ -12,6 +12,7 @@ struct UploadView: View {
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var showFilePicker = false
     @State private var showCamera = false
+    @State private var hasLoadedOnce = false
 
     var body: some View {
         NavigationStack {
@@ -41,6 +42,15 @@ struct UploadView: View {
                 guard !items.isEmpty else { return }
                 m.loadPhotos(items)
                 photoItems = []
+            }
+            // 进页面就自动拉一次列表
+            //
+            // 拆 Tab 时漏了这个，导致每次启动都要手动点刷新才看得到文件。
+            // 只在第一次出现时拉，切 Tab 回来不重复请求。
+            .task {
+                guard !hasLoadedOnce, m.ready else { return }
+                hasLoadedOnce = true
+                await m.refreshRemote()
             }
             .sheet(isPresented: $showFilePicker) {
                 DocumentPicker { urls in
@@ -204,7 +214,12 @@ struct UploadView: View {
         } header: {
             Text("电脑上的文件（\(m.remoteFiles.count)）")
         } footer: {
-            Text("点眼睛预览或下载；点垃圾桶会连电脑上的文件一起删除。")
+            VStack(alignment: .leading, spacing: 4) {
+                Text("点眼睛预览或下载；点垃圾桶会连电脑上的文件一起删除。")
+                if let t = m.remoteCacheTime {
+                    Text("上次刷新：\(timeText(t))")
+                }
+            }
         }
     }
 }
