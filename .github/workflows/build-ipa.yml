@@ -134,6 +134,24 @@ jobs:
             grep -E "error:|错误:" "$LOG" | head -20 | while IFS= read -r line; do
               echo "::error::$(echo "$line" | sed 's/^ *//')"
             done
+
+            # 同时写进 Job Summary：公开仓库匿名也能在运行页面看到
+            {
+              echo "## 编译失败"
+              echo ""
+              echo '```'
+              grep -E "error:" "$LOG" | head -25 || echo "(没抓到 error 行)"
+              echo '```'
+              echo ""
+              echo "### 失败位置上下文"
+              echo '```'
+              grep -n -E "error:" "$LOG" | head -3 | while IFS=: read -r ln rest; do
+                sed -n "$((ln>6?ln-6:1)),$((ln+6))p" "$LOG"
+                echo "---"
+              done
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+
             echo "=========== 失败处的上下文 ==========="
             grep -n -E "error:" "$LOG" | head -5 | while IFS=: read -r ln rest; do
               sed -n "$((ln>4?ln-4:1)),$((ln+4))p" "$LOG"
