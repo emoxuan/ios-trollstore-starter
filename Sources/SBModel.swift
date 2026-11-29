@@ -1,0 +1,415 @@
+import Foundation
+import SwiftUI
+import UIKit
+import PhotosUI
+
+/// App 的共享状态与业务逻辑
+///
+/// 拆成两个 Tab 后，配置页和上传页要共享「地址/令牌/已收文件」这些数据，
+/// 所以集中放在这里，两个页面各自只负责渲染。
+@MainActor
+final class SBModel: ObservableObject {
+
+    // MARK: - Tab
+
+    /// 0 = 上传，1 = 配置
+    @Published var selectedTab: Int = 0
+
+    // MARK: - 配置输入（正在编辑的值）
+
+    @Published var lanInput = ""
+    @Published var wanInput = ""
+    @Published var tokenInput = ""
+
+    // MARK: - 已保存的配置（驱动界面状态）
+
+    @Published var savedLan = ""
+    @Published var savedWan = ""
+    @Published var savedToken = ""
+
+    // MARK: - 连接检测
+
+    @Published var lanStatus = "未检测"
+    @Published var wanStatus = "未检测"
+    @Published var checking = false
+
+    // MARK: - 待上传
+
+    @Published var pickedFiles: [PickedFile] = []
+    @Published var uploading = false
+    @Published var progress: Double = 0
+    @Published var statusText = ""
+
+    // MARK: - 已收文件
+
+    @Published var remoteFiles: [SBUploader.RemoteFile] = []
+    @Published var loadingRemote = false
+    @Published var remoteError = ""
+
+    // MARK: - 预览与删除
+
+    @Published var previewItem: PreviewItem?
+    @Published var pendingDelete: SBUploader.RemoteFile?
+
+    // MARK: - 更新
+
+    @Published var checkingUpdate = false
+    @Published var updateInfo: SBUpdater.UpdateInfo?
+    @Published var showUpdateAlert = false
+    @Published var updateAlertTitle = ""
+    @Published var updateAlertMessage = ""
+
+    // MARK: - 诊断
+
+    @Published var showDiagnostics = false
+
+    var ready: Bool {
+        !savedToken.isEmpty && (!savedLan.isEmpty || !savedWan.isEmpty)
+    }
+
+    /// 当前用在请求里的基础地址
+    var activeBase: String { savedLan.isEmpty ? savedWan : savedLan }
+
+    init() {
+        reloadConfig()
+    }
+
+    // MARK: - 配置读写
+
+    func reloadConfig() {
+        savedLan = SBStore.lan
+        savedWan = SBStore.wan
+        savedToken = SBStore.token
+        lanInput = savedLan
+        wanInput = savedWan
+        tokenInput = savedToken
+    }
+
+    /// 点「重新编辑」：把已保存的值回填到输入框
+    func startEditing() {
+        lanInput = savedLan
+        wanInput = savedWan
+        tokenInput = savedToken
+    }
+
+    func saveConfig() {
+        var ok = true
+
+        if lanInput.isEmpty { SBStore.clearLan() }
+        else if !SBStore.setLan(lanInput) { ok = false }
+
+        if wanInput.isEmpty { SBStore.clearWan() }
+        else if !SBStore.setWan(wanInput) { ok = false }
+
+        if !tokenInput.isEmpty, !SBStore.setToken(tokenInput) { ok = false }
+
+        if ok {
+            reloadConfig()
+            statusText = "配置已保存"
+            lanStatus = "未检测"
+            wanStatus = "未检测"
+            Task { await refreshRemote() }
+        } else {
+            statusText = "保存失败：地址格式不对"
+        }
+    }
+
+    func clearToken() {
+        SBStore.clearToken()
+        reloadConfig()
+        statusText = "令牌已清除"
+    }
+
+    /// 输入框下方的「将保存为 …」预览
+    func normalizedHint(_ raw: String) -> String? {
+        let t = SBStore.normalizeURL(raw)
+        guard !t.isEmpty else { return nil }
+        guard t != raw.trimmingCharacters(in: .whitespaces) else { return nil }
+        return t
+    }
+
+    // MARK: - 连接检测
+
+    func checkAll() {
+        guard !checking else { return }
+        checking = true
+        lanStatus = savedLan.isEmpty ? "未配置" : "检测中…"
+        wanStatus = savedWan.isEmpty ? "未配置" : "检测中…"
+
+        let group = DispatchGroup()
+
+        if !savedLan.isEmpty {
+            group.enter()
+            SBUploader.shared.ping(savedLan) { [weak self] r in
+                DispatchQueue.main.async {
+                    self?.lanStatus = r.ok ? "✅ 正常（\(r.host ?? "-")）" : r.message
+                }
+                group.leave()
+            }
+        }
+        if !savedWan.isEmpty {
+            group.enter()
+            SBUploader.shared.ping(savedWan) { [weak self] r in
+                DispatchQueue.main.async {
+                    self?.wanStatus = r.ok ? "✅ 正常（\(r.host ?? "-")）" : r.message
+                }
+                group.leave()
+            }
+        }
+
+        group.notify(queue: .main) { [weak self] in
+            self?.checking = false
+        }
+    }
+
+    // MARK: - 选文件
+
+    func addFile(url: URL) {
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+
+        let name = url.lastPathComponent
+        let staged = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pick-\(UUID().uuidString)-\(name)")
+        do {
+            try FileManager.default.copyItem(at: url, to: staged)
+            let attrs = try? FileManager.default.attributesOfItem(atPath: staged.path)
+            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+            pickedFiles.append(PickedFile(name: name, url: staged, bytes: size))
+        } catch {
+            statusText = "读取 \(name) 失败：\(error.localizedDescription)"
+        }
+    }
+
+    func loadPhotos(_ items: [PhotosPickerItem]) {
+        for item in items {
+            item.loadTransferable(type: PickedImage.self) { [weak self] result in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    switch result {
+                    case .success(let p):
+                        if let p { self.pickedFiles.append(p.file) }
+                        else { self.statusText = "有一项读取失败（iCloud 可能未下载完成）" }
+                    case .failure(let e):
+                        self.statusText = "读取失败：\(e.localizedDescription)"
+                    }
+                }
+            }
+        }
+    }
+
+    func saveTempImage(_ image: UIImage) {
+        guard let data = image.jpegData(compressionQuality: 0.9) else { return }
+        let name = "IMG-\(Int(Date().timeIntervalSince1970)).jpg"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        do {
+            try data.write(to: url)
+            pickedFiles.append(PickedFile(name: name, url: url, bytes: Int64(data.count)))
+        } catch {
+            statusText = "保存照片失败：\(error.localizedDescription)"
+        }
+    }
+
+    func removePicked(_ f: PickedFile) {
+        pickedFiles.removeAll { $0.id == f.id }
+        try? FileManager.default.removeItem(at: f.url)
+    }
+
+    func clearPicked() {
+        for f in pickedFiles { try? FileManager.default.removeItem(at: f.url) }
+        pickedFiles.removeAll()
+    }
+
+    // MARK: - 上传
+
+    func startUpload() {
+        guard !uploading, !pickedFiles.isEmpty else { return }
+        uploading = true
+        progress = 0
+        statusText = "准备上传…"
+
+        let list = pickedFiles
+        let total = list.reduce(Int64(0)) { $0 + $1.bytes }
+        var sentBefore: Int64 = 0
+
+        func next(_ idx: Int) {
+            guard idx < list.count else {
+                DispatchQueue.main.async {
+                    self.uploading = false
+                    self.progress = 1
+                    self.statusText = "全部完成（\(list.count) 个）"
+                    self.pickedFiles.removeAll()
+                    Task { await self.refreshRemote() }
+                }
+                return
+            }
+            let f = list[idx]
+            DispatchQueue.main.async {
+                self.statusText = "上传中 \(idx + 1)/\(list.count)：\(f.name)"
+            }
+            SBUploader.shared.upload(fileURL: f.url, filename: f.name, progress: { [weak self] p in
+                let overall = total > 0
+                    ? (Double(sentBefore) + p * Double(f.bytes)) / Double(total)
+                    : p
+                DispatchQueue.main.async { self?.progress = overall }
+            }, completion: { [weak self] result in
+                if case .failure(let e) = result {
+                    DispatchQueue.main.async {
+                        self?.statusText = "\(f.name) 失败：\(e.localizedDescription)"
+                    }
+                }
+                sentBefore += f.bytes
+                try? FileManager.default.removeItem(at: f.url)
+                next(idx + 1)
+            })
+        }
+        next(0)
+    }
+
+    // MARK: - 已收文件
+
+    func refreshRemote() async {
+        guard ready else { return }
+        loadingRemote = true
+        remoteError = ""
+
+        var lastError = ""
+        for base in SBStore.candidates {
+            let result: Result<[SBUploader.RemoteFile], Error> = await withCheckedContinuation { cont in
+                SBUploader.shared.listFiles(via: base) { cont.resume(returning: $0) }
+            }
+            switch result {
+            case .success(let list):
+                remoteFiles = list
+                loadingRemote = false
+                return
+            case .failure(let e):
+                lastError = e.localizedDescription
+            }
+        }
+        remoteError = lastError.isEmpty ? "读取失败" : lastError
+        loadingRemote = false
+    }
+
+    /// 查看：先下载到本地再预览
+    func openRemote(_ f: SBUploader.RemoteFile) {
+        guard let base = SBStore.candidates.first,
+              let url = SBUploader.shared.fileURL(id: f.id, via: base) else {
+            statusText = "无法生成下载链接"
+            return
+        }
+
+        statusText = "正在下载 \(f.name)…"
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 120
+        req.setValue(SBStore.token, forHTTPHeaderField: "X-Token")
+
+        URLSession.shared.downloadTask(with: req) { [weak self] tmp, resp, err in
+            // downloadTask 的临时文件在回调结束后就被系统清理，
+            // 必须在回调内部完成复制
+            if let err {
+                DispatchQueue.main.async {
+                    self?.statusText = "下载失败：\(err.localizedDescription)"
+                }
+                return
+            }
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200, let tmp else {
+                let hint = code == 401 ? "令牌无效" : "HTTP \(code)"
+                DispatchQueue.main.async { self?.statusText = "下载失败：\(hint)" }
+                return
+            }
+
+            let cleanName = f.name
+                .components(separatedBy: CharacterSet(charactersIn: "/\\:*?\"<>|\u{0}"))
+                .joined(separator: "_")
+            let dest = FileManager.default.temporaryDirectory
+                .appendingPathComponent("view-\(UUID().uuidString)-\(cleanName)")
+
+            do {
+                try FileManager.default.moveItem(at: tmp, to: dest)
+            } catch {
+                guard (try? FileManager.default.copyItem(at: tmp, to: dest)) != nil else {
+                    DispatchQueue.main.async {
+                        self?.statusText = "保存失败：\(error.localizedDescription)"
+                    }
+                    return
+                }
+            }
+
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.statusText = ""
+                self.previewItem = PreviewItem(url: dest, name: f.name)
+            }
+        }.resume()
+    }
+
+    func askDelete(_ f: SBUploader.RemoteFile) {
+        pendingDelete = f
+    }
+
+    func confirmDelete(_ f: SBUploader.RemoteFile) {
+        guard let base = SBStore.candidates.first else { return }
+        SBUploader.shared.delete(id: f.id, removeFile: true, via: base) { [weak self] result in
+            DispatchQueue.main.async {
+                switch result {
+                case .success:
+                    self?.remoteFiles.removeAll { $0.id == f.id }
+                    self?.statusText = "已删除 \(f.name)"
+                case .failure(let e):
+                    self?.statusText = "删除失败：\(e.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    // MARK: - 更新
+
+    func checkUpdate() {
+        guard !checkingUpdate else { return }
+        checkingUpdate = true
+
+        SBUpdater.shared.check { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.checkingUpdate = false
+                switch result {
+                case .success(let info):
+                    self.updateInfo = info
+                    if info.isNewer {
+                        self.updateAlertTitle = "发现新版本 \(info.latestVersion)"
+                        self.updateAlertMessage = info.notes.isEmpty
+                            ? "当前 \(SBUpdater.currentVersion)，最新 \(info.latestVersion)。"
+                            : String(info.notes.prefix(400))
+                    } else {
+                        self.updateAlertTitle = "已是最新"
+                        self.updateAlertMessage = "当前版本 \(SBUpdater.currentVersion)"
+                    }
+                case .failure(let e):
+                    self.updateInfo = nil
+                    self.updateAlertTitle = "检查失败"
+                    self.updateAlertMessage = e.localizedDescription
+                }
+                self.showUpdateAlert = true
+            }
+        }
+    }
+
+    func installUpdate(_ info: SBUpdater.UpdateInfo) {
+        guard let ipa = info.ipaURL else {
+            SBUpdater.shared.openReleasePage(info.releasePage)
+            return
+        }
+        if !SBUpdater.shared.installWithTrollStore(ipaURL: ipa) {
+            statusText = "无法调起 TrollStore，已打开下载页"
+            SBUpdater.shared.openReleasePage(info.releasePage)
+        }
+    }
+
+    // MARK: - 诊断
+
+    func diagnosticText() -> String {
+        SBUploader.shared.diagnosticText()
+    }
+}

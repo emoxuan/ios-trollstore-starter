@@ -1,0 +1,194 @@
+import SwiftUI
+import UIKit
+
+/// 配置页
+///
+/// 服务器信息、连接检测、版本与更新都在这里。
+/// 设置一次即可，日常使用只需「上传」页。
+struct SettingsView: View {
+    @EnvironmentObject var m: SBModel
+
+    @FocusState private var focused: Field?
+    enum Field: Hashable { case lan, wan, token }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                serverSection
+                if m.ready { connectionSection }
+                aboutSection
+            }
+            .navigationTitle("配置")
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("收起键盘") { focused = nil }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Menu {
+                        Button {
+                            Task { await m.refreshRemote() }
+                        } label: {
+                            Label("刷新已收文件", systemImage: "arrow.clockwise")
+                        }
+                        Button {
+                            m.checkUpdate()
+                        } label: {
+                            Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        Button {
+                            m.showDiagnostics = true
+                        } label: {
+                            Label("诊断信息", systemImage: "stethoscope")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 服务器
+
+    private var serverSection: some View {
+        Section {
+            field("局域网地址", text: $m.lanInput,
+                  placeholder: "192.168.1.100:8737", which: .lan)
+
+            field("公网地址（可选）", text: $m.wanInput,
+                  placeholder: "https://你的域名", which: .wan)
+
+            field("访问令牌", text: $m.tokenInput,
+                  placeholder: "在电脑端 ShareBridge 界面复制", which: .token)
+
+            Button {
+                focused = nil
+                m.saveConfig()
+            } label: {
+                HStack {
+                    Image(systemName: "square.and.arrow.down")
+                    Text("保存配置")
+                }
+            }
+            .buttonStyle(.borderless)
+            .contentShape(Rectangle())
+
+            let hasAddr = !m.lanInput.isEmpty || !m.wanInput.isEmpty
+            let hasToken = !m.tokenInput.isEmpty
+            if !(hasAddr && hasToken) {
+                Text(hasAddr ? "还差令牌" : (hasToken ? "还差服务器地址" : "请填写服务器地址和令牌"))
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
+
+            if m.ready {
+                Button("重新编辑配置") {
+                    m.startEditing()
+                    focused = .lan
+                }
+                Button("清除令牌", role: .destructive) {
+                    m.clearToken()
+                }
+            }
+        } header: {
+            Text("服务器")
+        } footer: {
+            Text("地址和令牌只存在本机，不打包进安装包。\n协议头可写可不写：局域网自动补 http://，公网域名自动补 https://。")
+        }
+    }
+
+    private func field(_ title: String, text: Binding<String>,
+                       placeholder: String, which: Field) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            TextField(placeholder, text: text)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+                .focused($focused, equals: which)
+                .submitLabel(.done)
+                .onSubmit { focused = nil }
+
+            if let hint = m.normalizedHint(text.wrappedValue) {
+                Text("将保存为 \(hint)")
+                    .font(.caption2)
+                    .foregroundStyle(.blue)
+            }
+        }
+    }
+
+    // MARK: - 连接检测
+
+    private var connectionSection: some View {
+        Section {
+            Button { m.checkAll() } label: {
+                HStack {
+                    Image(systemName: m.checking ? "hourglass" : "wifi")
+                    Text(m.checking ? "检测中…" : "检测连接")
+                }
+            }
+            .disabled(m.checking)
+
+            LabeledContent("局域网", value: m.lanStatus)
+            if !m.savedWan.isEmpty {
+                LabeledContent("公网", value: m.wanStatus)
+            }
+        } header: {
+            Text("连接检测")
+        } footer: {
+            Text("首次点这个按钮时系统会询问本地网络权限，请选「允许」。分享扩展自己没有权限弹窗。")
+        }
+    }
+
+    // MARK: - 关于
+
+    private var aboutSection: some View {
+        Section {
+            LabeledContent("当前版本", value: SBUpdater.currentVersion)
+
+            Button {
+                m.checkUpdate()
+            } label: {
+                HStack {
+                    Image(systemName: m.checkingUpdate
+                          ? "hourglass" : "arrow.triangle.2.circlepath")
+                    Text(m.checkingUpdate ? "检查中…" : "检查更新")
+                }
+            }
+            .disabled(m.checkingUpdate)
+
+            if let info = m.updateInfo {
+                if info.isNewer {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("有新版本 \(info.latestVersion)")
+                            .font(.footnote).bold().foregroundStyle(.blue)
+                        if !info.notes.isEmpty {
+                            Text(info.notes)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(6)
+                        }
+                    }
+                    Button("用 TrollStore 安装 \(info.latestVersion)") {
+                        m.installUpdate(info)
+                    }
+                    .bold()
+                } else {
+                    Text("已是最新版本")
+                        .font(.footnote).foregroundStyle(.green)
+                }
+
+                Button("打开 Release 页面") {
+                    SBUpdater.shared.openReleasePage(info.releasePage)
+                }
+                .font(.footnote)
+            }
+        } header: {
+            Text("关于")
+        } footer: {
+            Text("「用 TrollStore 安装」会直接调起 TrollStore 覆盖安装，不需要先删除。\n需要 TrollStore 设置里开启 URL Scheme。")
+        }
+    }
+}
