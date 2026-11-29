@@ -440,18 +440,22 @@ final class SBUploader {
             req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
             req.httpBody = data
 
-            URLSession.shared.dataTask(with: req) { respData, resp, err in                if self.isCancelled {
+            URLSession.shared.dataTask(with: req) { respData, resp, err in
+                if self.isCancelled {
                     cleanup()
                     completion(.failure(SBError.network("已取消")))
                     return
                 }
 
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                let ok = code == 200 && (respData.flatMap {
-                    try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
-                }?["ok"] as? Bool ?? false) == true
+                var chunkOK = false
+                if code == 200, let d = respData,
+                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                   (obj["ok"] as? Bool) == true {
+                    chunkOK = true
+                }
 
-                if ok {
+                if chunkOK {
                     sentSet.insert(i)
                     session.sent = Array(sentSet)
                     sessions[key] = session
