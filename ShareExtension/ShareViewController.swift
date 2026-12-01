@@ -24,6 +24,7 @@ class ShareViewController: UIViewController {
     private let wanField = UITextField()
     private let tokenField = UITextField()
     private let saveButton = UIButton(type: .system)
+    private let diagButton = UIButton(type: .system)
     private var configBox: UIStackView!
 
     private var uploadTask: URLSessionUploadTask?
@@ -94,9 +95,15 @@ class ShareViewController: UIViewController {
         closeButton.titleLabel?.font = .systemFont(ofSize: 17, weight: .medium)
         closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
 
+        diagButton.setTitle("诊断：这次分享拿到了什么", for: .normal)
+        diagButton.titleLabel?.font = .systemFont(ofSize: 14)
+        diagButton.setTitleColor(.secondaryLabel, for: .normal)
+        diagButton.addTarget(self, action: #selector(diagTapped), for: .touchUpInside)
+
         configBox = buildConfigBox()
 
-        [iconView, titleLabel, statusLabel, progressBar, configBox, detailLabel, closeButton]
+        [iconView, titleLabel, statusLabel, progressBar, configBox, detailLabel,
+         diagButton, closeButton]
             .forEach { stack.addArrangedSubview($0) }
 
         NSLayoutConstraint.activate([
@@ -278,6 +285,17 @@ class ShareViewController: UIViewController {
             }
             try FileManager.default.copyItem(at: src, to: staged)
         } catch {
+            // 复制失败时，如果这个 URL 本身就是「地址包装」，直接给出可读的结论
+            if let target = Self.peekURLWrapper(at: src) {
+                showResult(ok: false,
+                           title: "读不到这个文件",
+                           detail: "\(safeName(target.lastPathComponent))\n\n"
+                                 + "扩展拿到的是一条地址，不是文件内容：\n"
+                                 + "\(target.path)\n\n"
+                                 + "如果它在 iCloud Drive 里，请先在「文件」App 里"
+                                 + "打开一次让它下载到本机，再重新分享。")
+                return
+            }
             showResult(ok: false, title: "暂存失败", detail: error.localizedDescription)
             return
         }
@@ -296,6 +314,38 @@ class ShareViewController: UIViewController {
 
         let attrs = try? FileManager.default.attributesOfItem(atPath: staged.path)
         let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+
+        // 解得出 URL 但常规方式读不到 → 再试安全作用域 + 文件协调（iCloud 占位文件
+        // 要靠 coordination 才会触发下载）。还是不行就明确告诉用户卡在哪，
+        // 不要再把一个叫 "file URL" 的垃圾传上去。
+        if let target = Self.peekURLWrapper(at: staged) {
+            try? FileManager.default.removeItem(at: staged)
+
+            if let (_, data) = Self.readFileAt(url: target) {
+                let realName = safeName(target.lastPathComponent)
+                let tmp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("sb-\(UUID().uuidString)-\(realName)")
+                do {
+                    try data.write(to: tmp, options: .atomic)
+                } catch {
+                    showResult(ok: false, title: "暂存失败", detail: error.localizedDescription)
+                    return
+                }
+                finishStaging(staged: tmp, name: realName)
+                return
+            }
+
+            let realName = safeName(target.lastPathComponent)
+            showResult(ok: false,
+                       title: "读不到这个文件",
+                       detail: "\(realName)\n\n"
+                             + "扩展拿到的是一条地址，不是文件内容：\n"
+                             + "\(target.path)\n\n"
+                             + "如果它在 iCloud Drive 里，请先在「文件」App 里"
+                             + "打开一次让它下载到本机，再重新分享。")
+            return
+        }
+
         guard size > 0 else {
             try? FileManager.default.removeItem(at: staged)
             showResult(ok: false, title: "文件为空", detail: name)
@@ -358,7 +408,57 @@ class ShareViewController: UIViewController {
         return nil
     }
 
+    // MARK: - 诊断
+
+    /// 把这次分享拿到的原始信息整理成一段文字。
+    ///
+    /// 为什么需要它：provider 报什么 UTI、loadItem 给回什么类型，
+    /// 只有在真机上分享真文件才知道。与其反复猜，不如让扩展自己说。
+    @objc private func diagTapped() {
+        var lines: [String] = []
+
+        if let items = extensionContext?.inputItems as? [NSExtensionItem] {
+            lines.append("NSExtensionItem: \(items.count) 个")
+            for (i, it) in items.enumerated() {
+                let n = it.attachments?.count ?? 0
+                lines.append("  #\(i) 附件 \(n) 个")
+                if let attr = it.attributedContentText?.string, !attr.isEmpty {
+                    lines.append("    文本: \(attr.prefix(60))")
+                }
+            }
+        } else {
+            lines.append("inputItems 取不到")
+        }
+
+        let items = (extensionContext?.inputItems as? [NSExtensionItem]) ?? []
+        let providers = items.compactMap { $0.attachments }.flatMap { $0 }
+        lines.append("")
+        lines.append("Providers: \(providers.count) 个")
+
+        for (i, p) in providers.enumerated() {
+            lines.append("  #\(i) \(p.registeredTypeIdentifiers.joined(separator: ", "))")
+            let probes: [UTType] = [.fileURL, .image, .movie, .pdf, .audio, .data,
+                                    .item, .content]
+            for t in probes where p.hasItemConformingToTypeIdentifier(t.identifier) {
+                lines.append("    符合 \(t.identifier)")
+            }
+            if let s = p.suggestedName, !s.isEmpty {
+                lines.append("    suggestedName: \(s)")
+            }
+        }
+
+        let text = lines.joined(separator: "\n")
+        detailLabel.text = text
+        print("[ShareBridge 诊断]\n" + text)
+    }
+
     /// 判断暂存文件是不是「一条 file:// 地址被当成文件存下来了」，是则返回真实文件。
+    ///
+    /// 这里要求目标**真的存在**。iCloud Drive 里的文件
+    /// （/private/var/mobile/Library/Mobile Documents/com~apple~CloudDocs/...）
+    /// 在扩展沙盒里往往 fileExists 返回 false —— 没下载到本机，
+    /// 或者扩展没有那个容器的读取权限。
+    /// 这种情况下不能装作成功，要让调用方拿到 URL 去报清楚的错误。
     private static func peelURLWrapper(at staged: URL) -> URL? {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: staged.path),
               let n = (attrs[.size] as? NSNumber)?.intValue,
@@ -369,13 +469,61 @@ class ShareViewController: UIViewController {
         guard let target = decodeFileURL(data), target.path != staged.path else {
             return nil
         }
-        // 目标必须是真存在的普通文件，否则别乱跳
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: target.path, isDirectory: &isDir),
               !isDir.boolValue else {
             return nil
         }
         return target
+    }
+
+    /// 只解出 URL，不要求文件存在。用于在失败时给出真实文件名和有意义的错误。
+    private static func peekURLWrapper(at staged: URL) -> URL? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: staged.path),
+              let n = (attrs[.size] as? NSNumber)?.intValue,
+              n > 0, n <= 8192,
+              let data = try? Data(contentsOf: staged) else {
+            return nil
+        }
+        guard let target = decodeFileURL(data), target.path != staged.path else {
+            return nil
+        }
+        return target
+    }
+
+    /// 尝试用几种方式读一个纯路径 URL 指向的文件。
+    ///
+    /// 依次尝试：
+    ///   1. 直接 FileManager（同容器内的文件）
+    ///   2. startAccessingSecurityScopedResource（别的 App 分享过来的）
+    ///   3. NSFileCoordinator（iCloud Drive 需要协调读取）
+    /// 全失败说明这个文件扩展确实碰不到。
+    private static func readFileAt(url: URL) -> (URL, Data)? {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+
+        func tryRead() -> Data? {
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir),
+                  !isDir.boolValue else { return nil }
+            return try? Data(contentsOf: url)
+        }
+
+        if let d = tryRead() { return (url, d) }
+
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        if let d = tryRead() { return (url, d) }
+
+        // iCloud Drive 的占位文件要靠 coordination 才会触发下载
+        var coordError: NSError?
+        var coordData: Data?
+        let coordinator = NSFileCoordinator()
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordError) { u in
+            coordData = try? Data(contentsOf: u)
+        }
+        if let d = coordData { return (url, d) }
+
+        return nil
     }
 
     // MARK: - 上传
