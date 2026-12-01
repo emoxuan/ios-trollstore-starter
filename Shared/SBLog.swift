@@ -72,14 +72,16 @@ enum SBLog {
     private static func write(_ level: Level, _ cat: String, _ text: String) {
         let line = Line(at: Date(), level: level, cat: cat, text: text)
 
+        // 锁要包住「进环形缓冲 + 落盘」两步。
+        // 只保护 ring 的话，两个线程的 appendToFile 会交错写同一文件，
+        // 日志会串行。
         lock.lock()
         ring.append(line)
         if ring.count > ringLimit {
             ring.removeFirst(ring.count - ringLimit)
         }
-        lock.unlock()
-
         appendToFile(line.formatted)
+        lock.unlock()
     }
 
     /// 立即落盘。失败就静默 —— 日志本身不能成为新的故障源。
