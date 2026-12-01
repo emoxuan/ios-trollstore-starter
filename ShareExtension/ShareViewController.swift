@@ -217,8 +217,23 @@ class ShareViewController: UIViewController {
             return
         }
 
-        let order: [UTType] = [.image, .movie, .fileURL, .pdf, .audio, .data]
-        guard let type = order.first(where: { provider.hasItemConformingToTypeIdentifier($0.identifier) }) else {
+        // 从「文件」App 分享出来的是 public.file-url，必须单独走 loadItem。
+        //
+        // 这里踩过一个坑：原来对 public.file-url 也调 loadFileRepresentation，
+        // 系统会把**这条 URL 本身**序列化成一个临时文件交给你（内容是 bplist，
+        // 里面躺着 file:///private/var/mobile/.../xxx.yaml 这个字符串），
+        // 于是电脑上收到的是一个 161 字节、名字叫 "file URL" 的垃圾文件。
+        // loadFileRepresentation 只适合「数据本身就是文件内容」的类型
+        // （图片、影片、PDF、data），不适合 file-url 这种「指向文件的引用」。
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            loadFileURLItem(provider)
+            return
+        }
+
+        let order: [UTType] = [.image, .movie, .pdf, .audio, .data]
+        guard let type = order.first(where: {
+            provider.hasItemConformingToTypeIdentifier($0.identifier)
+        }) else {
             showResult(ok: false, title: "不支持的类型", detail: "无法识别这个文件")
             return
         }
@@ -230,32 +245,137 @@ class ShareViewController: UIViewController {
                                 detail: error?.localizedDescription ?? "未拿到文件地址")
                 return
             }
-
-            let name = self.safeName(url.lastPathComponent)
-            let staged = FileManager.default.temporaryDirectory
-                .appendingPathComponent("sb-\(UUID().uuidString)-\(name)")
-            do {
-                try FileManager.default.copyItem(at: url, to: staged)
-            } catch {
-                self.showResult(ok: false, title: "暂存失败", detail: error.localizedDescription)
-                return
-            }
-
-            let attrs = try? FileManager.default.attributesOfItem(atPath: staged.path)
-            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-            guard size > 0 else {
-                try? FileManager.default.removeItem(at: staged)
-                self.showResult(ok: false, title: "文件为空", detail: name)
-                return
-            }
-
-            self.pendingFile = staged
-            self.pendingName = name
-            self.pendingSize = size
-            self.candidates = SBStore.candidates
-            self.attemptIndex = 0
-            self.uploadNext()
+            self.stageAndUpload(src: url)
         }
+    }
+
+    /// public.file-url 路线：loadItem 拿到 URL 对象，再去读它指向的文件。
+    private func loadFileURLItem(_ provider: NSItemProvider) {
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier,
+                          options: nil) { [weak self] item, error in
+            guard let self else { return }
+            guard let url = Self.decodeFileURL(item) else {
+                self.showResult(ok: false, title: "读取文件失败",
+                                detail: error?.localizedDescription ?? "拿到的不是文件地址")
+                return
+            }
+            self.stageAndUpload(src: url)
+        }
+    }
+
+    /// 把源文件复制到沙盒临时目录，再交给上传流程。
+    private func stageAndUpload(src: URL) {
+        // 从别的 App 分享过来的文件在安全作用域里，不申请就读不了
+        let scoped = src.startAccessingSecurityScopedResource()
+        defer { if scoped { src.stopAccessingSecurityScopedResource() } }
+
+        let name = safeName(src.lastPathComponent)
+        let staged = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sb-\(UUID().uuidString)-\(name)")
+        do {
+            if FileManager.default.fileExists(atPath: staged.path) {
+                try FileManager.default.removeItem(at: staged)
+            }
+            try FileManager.default.copyItem(at: src, to: staged)
+        } catch {
+            showResult(ok: false, title: "暂存失败", detail: error.localizedDescription)
+            return
+        }
+
+        finishStaging(staged: staged, name: name)
+    }
+
+    private func finishStaging(staged: URL, name: String) {
+        // 安全网：有的 provider 只肯给 public.data，内容其实还是那条 file:// 地址。
+        // 暂存下来的东西如果很小、且解码得出一个 file:// URL，就改读真正的文件。
+        if let target = Self.peelURLWrapper(at: staged) {
+            try? FileManager.default.removeItem(at: staged)
+            stageAndUpload(src: target)
+            return
+        }
+
+        let attrs = try? FileManager.default.attributesOfItem(atPath: staged.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else {
+            try? FileManager.default.removeItem(at: staged)
+            showResult(ok: false, title: "文件为空", detail: name)
+            return
+        }
+
+        pendingFile = staged
+        pendingName = name
+        pendingSize = size
+        candidates = SBStore.candidates
+        attemptIndex = 0
+        uploadNext()
+    }
+
+    /// loadItem 给回来的东西类型不固定：URL / NSURL / Data(bplist 或纯文本) / String。
+    /// 统一解成一个 file:// URL。
+    private static func decodeFileURL(_ item: Any?) -> URL? {
+        if let u = item as? URL { return u.isFileURL ? u : nil }
+        if let u = item as? NSURL { return u.isFileURL ? u as URL : nil }
+
+        if let s = item as? String, let u = URL(string: s), u.isFileURL {
+            return u
+        }
+
+        guard let data = item as? Data, !data.isEmpty else { return nil }
+
+        // bplist / xml plist：可能顶层就是字符串，也可能是数组或字典包着
+        if let plist = try? PropertyListSerialization.propertyList(
+            from: data, options: [], format: nil) {
+            if let u = firstFileURL(in: plist) { return u }
+        }
+
+        // 纯文本
+        if let text = String(data: data, encoding: .utf8) {
+            let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let u = URL(string: t), u.isFileURL { return u }
+        }
+        return nil
+    }
+
+    /// 在任意 plist 结构里找第一条 file:// 地址。
+    private static func firstFileURL(in value: Any) -> URL? {
+        if let s = value as? String {
+            if let u = URL(string: s), u.isFileURL { return u }
+            return nil
+        }
+        if let arr = value as? [Any] {
+            for e in arr {
+                if let u = firstFileURL(in: e) { return u }
+            }
+        }
+        if let dict = value as? [String: Any] {
+            for v in dict.values {
+                if let u = firstFileURL(in: v) { return u }
+            }
+        }
+        if let d = value as? Data {
+            return decodeFileURL(d)
+        }
+        return nil
+    }
+
+    /// 判断暂存文件是不是「一条 file:// 地址被当成文件存下来了」，是则返回真实文件。
+    private static func peelURLWrapper(at staged: URL) -> URL? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: staged.path),
+              let n = (attrs[.size] as? NSNumber)?.intValue,
+              n > 0, n <= 8192,
+              let data = try? Data(contentsOf: staged) else {
+            return nil
+        }
+        guard let target = decodeFileURL(data), target.path != staged.path else {
+            return nil
+        }
+        // 目标必须是真存在的普通文件，否则别乱跳
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: target.path, isDirectory: &isDir),
+              !isDir.boolValue else {
+            return nil
+        }
+        return target
     }
 
     // MARK: - 上传
