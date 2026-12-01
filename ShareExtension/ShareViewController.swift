@@ -217,12 +217,81 @@ class ShareViewController: UIViewController {
             return
         }
 
-        let order: [UTType] = [.image, .movie, .fileURL, .pdf, .audio, .data]
+        // public.file-url 必须用 loadItem，不能用 loadFileRepresentation。
+        //
+        // 这是 2.6.2 起就存在的 bug：
+        //   order 里含 .fileURL，一旦命中就对它调 loadFileRepresentation。
+        //   而 file-url 的语义是「指向文件的引用」，系统会把这**条 URL 本身**
+        //   序列化成一个小文件（bplist，一两百字节，内容是 file:///private/...）
+        //   交给你。于是上传的就是那个文件，电脑上看到名字叫 "file URL"。
+        //
+        // 实测样本：236 B，内容是
+        //   ['file:///private/var/mobile/Containers/Shared/AppGroup/.../虚拟定位_1.3.7.ipa']
+        //
+        // 正确做法：loadItem 拿 URL 对象，再读它指向的真实文件。
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            loadByFileURL(provider)
+            return
+        }
+
+        let order: [UTType] = [.image, .movie, .pdf, .audio, .data]
         guard let type = order.first(where: { provider.hasItemConformingToTypeIdentifier($0.identifier) }) else {
             showResult(ok: false, title: "不支持的类型", detail: "无法识别这个文件")
             return
         }
 
+        loadFromProvider(provider, type: type)
+    }
+
+    /// file-url 路线：拿 URL 对象，再读真实文件。
+    ///
+    /// 该 URL 可能是：
+    ///   - 别的 App 沙盒里的文件 → 需要 security-scoped
+    ///   - 第三方文件 App 的 File Provider 目录 → 同上
+    ///   - iCloud Drive 占位符 → 读不到（这类请用主 App 的文件选择器）
+    ///
+    /// 读不到就退回 2.6.2 原逻辑，不阻断。
+    private func loadByFileURL(_ provider: NSItemProvider) {
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier,
+                          options: nil) { [weak self] item, _ in
+            guard let self else { return }
+
+            guard let target = Self.decodeFileURLItem(item) else {
+                DispatchQueue.main.async { self.loadFromProvider(provider, type: .data) }
+                return
+            }
+
+            // security-scoped：第三方 App / File Provider 的文件必须这样读
+            let scoped = target.startAccessingSecurityScopedResource()
+            defer { if scoped { target.stopAccessingSecurityScopedResource() } }
+
+            let name = self.safeName(target.lastPathComponent)
+            let staged = FileManager.default.temporaryDirectory
+                .appendingPathComponent("sb-\(UUID().uuidString)-\(name)")
+
+            var copied = false
+            if FileManager.default.fileExists(atPath: target.path) {
+                try? FileManager.default.removeItem(at: staged)
+                do {
+                    try FileManager.default.copyItem(at: target, to: staged)
+                    copied = true
+                } catch {
+                    copied = false
+                }
+            }
+
+            if !copied {
+                // 读不到真实文件 → 退回老路，绝不阻断
+                DispatchQueue.main.async { self.loadFromProvider(provider, type: .data) }
+                return
+            }
+
+            DispatchQueue.main.async { self.beginUpload(staged: staged, name: name) }
+        }
+    }
+
+    /// 2.6.2 的原路径：loadFileRepresentation → 暂存 → 上传
+    private func loadFromProvider(_ provider: NSItemProvider, type: UTType) {
         provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { [weak self] url, error in
             guard let self else { return }
             guard let url else {
@@ -241,21 +310,66 @@ class ShareViewController: UIViewController {
                 return
             }
 
-            let attrs = try? FileManager.default.attributesOfItem(atPath: staged.path)
-            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-            guard size > 0 else {
-                try? FileManager.default.removeItem(at: staged)
-                self.showResult(ok: false, title: "文件为空", detail: name)
-                return
-            }
-
-            self.pendingFile = staged
-            self.pendingName = name
-            self.pendingSize = size
-            self.candidates = SBStore.candidates
-            self.attemptIndex = 0
-            self.uploadNext()
+            self.beginUpload(staged: staged, name: name)
         }
+    }
+
+    /// 校验大小后进入上传（2.6.2 的原逻辑）
+    private func beginUpload(staged: URL, name: String) {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: staged.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else {
+            try? FileManager.default.removeItem(at: staged)
+            showResult(ok: false, title: "文件为空", detail: name)
+            return
+        }
+
+        pendingFile = staged
+        pendingName = name
+        pendingSize = size
+        candidates = SBStore.candidates
+        attemptIndex = 0
+        uploadNext()
+    }
+
+    /// loadItem 给回来的东西类型不固定：URL / NSURL / Data(bplist 或纯文本) / String
+    private static func decodeFileURLItem(_ item: Any?) -> URL? {
+        if let u = item as? URL { return u.isFileURL ? u : nil }
+        if let u = item as? NSURL { return u.isFileURL ? (u as URL) : nil }
+        if let s = item as? String, let u = URL(string: s), u.isFileURL { return u }
+        guard let d = item as? Data, !d.isEmpty else { return nil }
+
+        if let plist = try? PropertyListSerialization.propertyList(
+            from: d, options: [], format: nil),
+           let u = firstFileURL(in: plist) {
+            return u
+        }
+        if let text = String(data: d, encoding: .utf8) {
+            let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let u = URL(string: t), u.isFileURL { return u }
+        }
+        return nil
+    }
+
+    private static func firstFileURL(in value: Any) -> URL? {
+        if let s = value as? String {
+            if let u = URL(string: s), u.isFileURL { return u }
+            return nil
+        }
+        if let arr = value as? [Any] {
+            for e in arr {
+                if let u = firstFileURL(in: e) { return u }
+            }
+        }
+        if let dict = value as? [String: Any] {
+            for v in dict.values {
+                if let u = firstFileURL(in: v) { return u }
+            }
+        }
+        if let d = value as? Data {
+            return decodeFileURLItem(d)
+        }
+        return nil
     }
 
     // MARK: - 上传
