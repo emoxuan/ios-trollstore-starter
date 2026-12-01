@@ -592,11 +592,15 @@ class ShareViewController: UIViewController {
 
     /// 尝试用几种方式读一个纯路径 URL 指向的文件。
     ///
-    /// 依次尝试：
-    ///   1. 直接 FileManager（同容器内的文件）
-    ///   2. startAccessingSecurityScopedResource（别的 App 分享过来的）
-    ///   3. NSFileCoordinator（iCloud Drive 需要协调读取）
-    /// 全失败说明这个文件扩展确实碰不到。
+    /// iCloud Drive 里的文件常常只是占位符（本地没实体），
+    /// 这时 `Data(contentsOf:)` 会失败。主 App 用 fileImporter 能正常传，
+    /// 是因为文件选择器本身会触发按需下载；扩展里必须自己做这一步。
+    ///
+    /// 顺序：
+    ///   1. 直接读（同容器 / 已下载到本机）
+    ///   2. 安全作用域（别的 App 分享过来的）
+    ///   3. iCloud 按需下载 + 轮询等待
+    ///   4. NSFileCoordinator 协调读取
     private static func readFileAt(url: URL) -> (URL, Data)? {
         let fm = FileManager.default
         var isDir: ObjCBool = false
@@ -607,13 +611,22 @@ class ShareViewController: UIViewController {
             return try? Data(contentsOf: url)
         }
 
-        if let d = tryRead() { return (url, d) }
+        func scoped(_ body: () -> Data?) -> Data? {
+            let ok = url.startAccessingSecurityScopedResource()
+            defer { if ok { url.stopAccessingSecurityScopedResource() } }
+            return body()
+        }
 
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         if let d = tryRead() { return (url, d) }
+        if let d = scoped(tryRead) { return (url, d) }
 
-        // iCloud Drive 的占位文件要靠 coordination 才会触发下载
+        // iCloud 按需下载：这正是主 App 走 fileImporter 时系统替它做的事。
+        // 不主动触发，占位符永远变不成实体文件。
+        if let d = downloadUbiquitousItem(url: url) {
+            return (url, d)
+        }
+
+        // 最后再试一次协调读取（有些容器要靠它才放行）
         var coordError: NSError?
         var coordData: Data?
         let coordinator = NSFileCoordinator()
@@ -622,6 +635,37 @@ class ShareViewController: UIViewController {
         }
         if let d = coordData { return (url, d) }
 
+        return nil
+    }
+
+    /// 对 iCloud 占位文件触发下载并等待，返回文件内容。
+    private static func downloadUbiquitousItem(url: URL) -> Data? {
+        let fm = FileManager.default
+
+        // 不是 iCloud 条目就没什么可下载的
+        guard let values = try? url.resourceValues(
+            forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey]),
+              values.isUbiquitousItem == true else {
+            return nil
+        }
+
+        // 已在下载也照样调，等于 no-op
+        try? fm.startDownloadingUbiquitousItem(at: url)
+
+        // 最多等 30 秒。iCloud 小文件通常 1~3 秒
+        let deadline = Date().addingTimeInterval(30)
+        while Date() < deadline {
+            if let ok = try? url.resourceValues(
+                    forKeys: [.ubiquitousItemDownloadingStatusKey]),
+               ok.ubiquitousItemDownloadingStatus == .current,
+               let data = try? Data(contentsOf: url) {
+                return data
+            }
+            if let data = try? Data(contentsOf: url) {
+                return data
+            }
+            Thread.sleep(forTimeInterval: 0.35)
+        }
         return nil
     }
 
