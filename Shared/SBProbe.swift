@@ -142,15 +142,31 @@ enum SBProbe {
                 out.append("  isReadable: \(v.isReadable.map(String.init) ?? "-")")
             }
 
-            // 真读一下，看能不能读到数据
+            // 真读一下，看能不能读到数据。
+            // 只对小文件做 —— 大文件（几百 MB）全读进内存会把扩展撑爆。
             let scoped = url.startAccessingSecurityScopedResource()
-            let readable = (try? Data(contentsOf: url)) != nil
+            var probeSize: Int64 = 0
+            if let a = try? fm.attributesOfItem(atPath: url.path),
+               let n = a[.size] as? NSNumber {
+                probeSize = n.int64Value
+            }
+            let cap: Int64 = 4 * 1024 * 1024   // 4 MB 以上只测能否打开
+            var readable = false
+            if probeSize <= cap {
+                readable = (try? Data(contentsOf: url)) != nil
+            } else {
+                if let h = try? FileHandle(forReadingFrom: url) {
+                    readable = true
+                    try? h.close()
+                }
+            }
             if scoped { url.stopAccessingSecurityScopedResource() }
             out.append("  securityScopedGranted: \(scoped)")
-            out.append("  canReadData: \(readable)")
+            out.append("  canReadData: \(readable)\(probeSize > cap ? " (大文件，仅测可打开)" : "")")
 
-            // 是不是「地址包装」小文件
-            if let d = try? Data(contentsOf: url), d.count <= 8192,
+            // 是不是「地址包装」小文件（只对小文件做）
+            if probeSize > 0, probeSize <= 8192,
+               let d = try? Data(contentsOf: url),
                let inner = SBWrap.decodeFileURL(d) {
                 out.append("  ⚠️ 这是一个 URL 包装文件 → \(inner.path)")
             }

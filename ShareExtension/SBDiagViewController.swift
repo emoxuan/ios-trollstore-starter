@@ -9,7 +9,8 @@ final class SBDiagViewController: UIViewController {
     private let textView = UITextView()
     private let toolbar = UISegmentedControl(items: ["全部", "警告+错误", "只看错误", "网络"])
     private var filterIndex = 0
-    private var lines: [SBLog.Line] = []
+    private var timer: Timer?
+    private var lastSnapshot = ""
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -37,9 +38,10 @@ final class SBDiagViewController: UIViewController {
         let bar = UILabel()
         bar.font = .systemFont(ofSize: 10)
         bar.textColor = .tertiaryLabel
-        bar.numberOfLines = 1
+        bar.numberOfLines = 2
+        bar.lineBreakMode = .byTruncatingMiddle
         bar.translatesAutoresizingMaskIntoConstraints = false
-        bar.text = "日志文件 \(SBLog.fileSizeText) · \(SBLog.fileURL.path)"
+        bar.text = "日志 \(SBLog.fileSizeText)\n\(SBLog.fileURL.path)"
         view.addSubview(bar)
 
         NSLayoutConstraint.activate([
@@ -57,60 +59,82 @@ final class SBDiagViewController: UIViewController {
             bar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -6)
         ])
 
-        // 定时刷新，扩展运行中能看到实时日志
-        Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.reload()
-        }
         reload()
     }
 
-    private func reload() {
-        lines = SBLog.recent(limit: 2000)
-        // 也把文件里的历史读进来（重启前的记录）
-        var combined = lines
-        if let data = try? Data(contentsOf: SBLog.fileURL),
-           let s = String(data: data, encoding: .utf8) {
-            // 文件是全量，直接解析成行展示文本
-            let fileLines = s.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-            if fileLines.count > combined.count {
-                textView.text = filteredText(fromRaw: fileLines)
-                return
-            }
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // 只在界面可见时轮询，消失就停，不占资源
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.reload()
         }
-        textView.text = filteredText(fromRaw: combined.map { $0.formatted })
     }
 
-    private func filteredText(fromRaw raw: [String]) -> String {
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        timer?.invalidate()
+        timer = nil
+    }
+
+    deinit {
+        timer?.invalidate()
+    }
+
+    private func reload() {
+        let text = buildText()
+        // 内容没变就不刷新，避免每秒重排整个 UITextView
+        guard text != lastSnapshot else { return }
+        lastSnapshot = text
+
+        // 记住原来的滚动位置，刷新后还原（否则会跳回顶部）
+        let offset = textView.contentOffset
+        textView.text = text
+        if offset.y > 0, offset.y < textView.contentSize.height {
+            textView.contentOffset = offset
+        }
+    }
+
+    private func buildText() -> String {
+        // 优先用内存环形缓冲（增量、快），文件只在需要历史时读
+        let memLines = SBLog.recent(limit: 2000).map { $0.formatted }
+
         let keep: [String]
         switch filterIndex {
-        case 1: keep = raw.filter { $0.contains(" WRN ") || $0.contains(" ERR ") }
-        case 2: keep = raw.filter { $0.contains(" ERR ") }
-        case 3: keep = raw.filter { $0.contains("[http]") }
-        default: keep = raw
+        case 1: keep = memLines.filter { $0.contains(" WRN ") || $0.contains(" ERR ") }
+        case 2: keep = memLines.filter { $0.contains(" ERR ") }
+        case 3: keep = memLines.filter { $0.contains("[http]") }
+        default: keep = memLines
         }
 
-        var header = ""
+        var out = ""
         let v = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?"
-        header += "扩展 v\(v)  系统 \(ProcessInfo.processInfo.operatingSystemVersionString)\n"
-        header += "日志文件 \(SBLog.fileSizeText)\n"
-        header += String(repeating: "─", count: 40) + "\n"
+        out += "扩展 v\(v)    \(ProcessInfo.processInfo.operatingSystemVersionString)\n"
+        out += "日志文件 \(SBLog.fileSizeText)  内存 \(memLines.count) 行\n"
+        out += String(repeating: "─", count: 44) + "\n"
 
         if keep.isEmpty {
-            return header + "(当前过滤条件下没有日志)\n\n提示：\n"
-                + "· 如果是刚发起的分享，等一两秒再看\n"
-                + "· 「全部」标签能看到所有内容"
+            out += "(当前过滤条件下没有日志)\n\n"
+            out += "提示：\n"
+            out += "· 刚发起的分享，等一两秒再看\n"
+            out += "· 切到「全部」能看到所有内容\n"
+            out += "· 想给作者看，点右上角「分享」导出完整日志\n"
+        } else {
+            out += keep.joined(separator: "\n")
         }
-        return header + keep.joined(separator: "\n")
+        return out
     }
 
     @objc private func filterChanged() {
         filterIndex = toolbar.selectedSegmentIndex
+        lastSnapshot = ""      // 强制刷新
         reload()
     }
 
     @objc private func shareTapped() {
         let v = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?"
-        let header = "ShareBridge 分享扩展诊断\n扩展版本 \(v)\n"
+        let header = "ShareBridge 分享扩展诊断\n"
+            + "扩展版本 \(v)\n"
             + "系统 \(ProcessInfo.processInfo.operatingSystemVersionString)\n"
             + "时间 \(Date())\n"
 
