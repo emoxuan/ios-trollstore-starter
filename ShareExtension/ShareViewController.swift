@@ -217,12 +217,75 @@ class ShareViewController: UIViewController {
             return
         }
 
-        let order: [UTType] = [.image, .movie, .fileURL, .pdf, .audio, .data]
+        // 不要用 loadFileRepresentation 处理 public.file-url。
+        //
+        // 系统对 file-url 语义是「指向文件的引用」，loadFileRepresentation
+        // 会把这**条 URL 本身**序列化成一个小文件交过来（内容是 bplist，
+        // 一两百字节，里面躺着 file:///private/var/mobile/... 这个字符串），
+        // 于是电脑上收到一个名字叫 "file URL" 的垃圾文件。
+        //
+        // 正确做法：loadItem 拿 URL 对象，再去读它指向的文件。
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            loadByFileURL(provider)
+            return
+        }
+
+        let order: [UTType] = [.image, .movie, .pdf, .audio, .data]
         guard let type = order.first(where: { provider.hasItemConformingToTypeIdentifier($0.identifier) }) else {
             showResult(ok: false, title: "不支持的类型", detail: "无法识别这个文件")
             return
         }
 
+        loadFromProvider(provider, type: type)
+    }
+
+    /// public.file-url 路线：拿 URL 再读真实文件。
+    /// 任何一步失败都退回 2.6.2 的老路（直接传），保证不会更差。
+    private func loadByFileURL(_ provider: NSItemProvider) {
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier,
+                          options: nil) { [weak self] item, _ in
+            guard let self else { return }
+
+            guard let target = Self.decodeFileURLItem(item) else {
+                // 解不出 URL → 退回老路
+                DispatchQueue.main.async {
+                    self.loadFromProvider(provider, type: .data)
+                }
+                return
+            }
+
+            // 从别的 App / iCloud 分享过来的文件在安全作用域里
+            let scoped = target.startAccessingSecurityScopedResource()
+            let staged = FileManager.default.temporaryDirectory
+                .appendingPathComponent("sb-\(UUID().uuidString)-\(self.safeName(target.lastPathComponent))")
+            var ok = false
+            do {
+                if FileManager.default.fileExists(atPath: staged.path) {
+                    try FileManager.default.removeItem(at: staged)
+                }
+                try FileManager.default.copyItem(at: target, to: staged)
+                ok = true
+            } catch {
+                ok = false
+            }
+            if scoped { target.stopAccessingSecurityScopedResource() }
+
+            if !ok {
+                // 读不到真实文件（例如 iCloud 占位符）→ 退回老路，不阻断
+                DispatchQueue.main.async {
+                    self.loadFromProvider(provider, type: .data)
+                }
+                return
+            }
+
+            DispatchQueue.main.async {
+                self.finishStaging(staged, name: self.safeName(target.lastPathComponent))
+            }
+        }
+    }
+
+    /// 2.6.2 的原路径：loadFileRepresentation → 暂存 → 上传
+    private func loadFromProvider(_ provider: NSItemProvider, type: UTType) {
         provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { [weak self] url, error in
             guard let self else { return }
             guard let url else {
@@ -231,111 +294,91 @@ class ShareViewController: UIViewController {
                 return
             }
 
-            var name = self.safeName(url.lastPathComponent)
-            var src = url
-
-            // 从「文件」App 分享 iCloud 里的文件时，系统有时交给我们的不是文件内容，
-            // 而是「一条 file:// 地址」被序列化成的小文件（bplist，一两百字节），
-            // 传上去电脑上就会看到名字叫 file URL 的垃圾。
-            // 这里先探一下：如果暂存前就知道它是地址包装，就改读真正的文件。
-            // 读不到也不阻断 —— 保持 2.6.2 的行为，该传什么传什么。
-            if let target = Self.realFileBehindWrapper(at: url) {
-                src = target
-                name = self.safeName(target.lastPathComponent)
-            }
-
+            let name = self.safeName(url.lastPathComponent)
             let staged = FileManager.default.temporaryDirectory
                 .appendingPathComponent("sb-\(UUID().uuidString)-\(name)")
             do {
-                try FileManager.default.copyItem(at: src, to: staged)
+                try FileManager.default.copyItem(at: url, to: staged)
             } catch {
                 self.showResult(ok: false, title: "暂存失败", detail: error.localizedDescription)
                 return
             }
 
-            let attrs = try? FileManager.default.attributesOfItem(atPath: staged.path)
-            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-            guard size > 0 else {
+            // 兜底：provider 只肯给 public.data，内容其实是 URL 包装时，
+            // 暂存下来的就是那小文件。这里不阻塞、不联网，只看它指向的
+            // 目标是否**已经在本机**，是就换掉。否则照 2.6.2 传。
+            if let real = Self.localFileBehindWrapper(at: staged) {
                 try? FileManager.default.removeItem(at: staged)
-                self.showResult(ok: false, title: "文件为空", detail: name)
+                self.finishStagingCopy(real)
                 return
             }
 
-            self.pendingFile = staged
-            self.pendingName = name
-            self.pendingSize = size
-            self.candidates = SBStore.candidates
-            self.attemptIndex = 0
-            self.uploadNext()
+            self.finishStaging(staged, name: name)
         }
     }
 
-    // MARK: - iCloud 地址包装处理
-    //
-    // 只做一件事：判断拿到的 URL 是不是「地址包装」，是则返回它指向的真实文件。
-    // 任何一步失败都返回 nil，调用方继续用原来的 URL ——
-    // 保证不会比 2.6.2 更差。
-
-    private static func realFileBehindWrapper(at url: URL) -> URL? {
-        // 只可能是小文件，大文件直接跳过
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+    /// 暂存文件是不是「地址包装」，且目标已在本机 → 返回目标；否则 nil。
+    /// 只读本地，不触发下载、不 sleep，避免拖垮扩展的时间预算。
+    private static func localFileBehindWrapper(at staged: URL) -> URL? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: staged.path),
               let n = (attrs[.size] as? NSNumber)?.intValue,
               n > 0, n <= 8192,
-              let data = try? Data(contentsOf: url) else {
+              let data = try? Data(contentsOf: staged),
+              let target = decodeFileURLItem(data),
+              target.path != staged.path else {
             return nil
         }
-
-        guard let target = decodeFileURL(data), target.path != url.path else {
-            return nil
-        }
-
-        // iCloud 占位符：主动触发下载，等最多 15 秒
-        // 主 App 走 fileImporter 时系统会替它做这件事，扩展里得自己来
-        if let ready = waitForUbiquitousDownload(target) {
-            return ready
-        }
-
-        // 已经在本机（或不是 iCloud 条目）就直接用
         var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: target.path, isDirectory: &isDir),
-           !isDir.boolValue {
-            return target
-        }
-        return nil
-    }
-
-    /// 触发 iCloud 按需下载并等待完成，返回可读取的 URL。
-    private static func waitForUbiquitousDownload(_ url: URL) -> URL? {
-        let fm = FileManager.default
-
-        guard let v = try? url.resourceValues(forKeys: [.isUbiquitousItemKey]),
-              v.isUbiquitousItem == true else {
+        guard FileManager.default.fileExists(atPath: target.path, isDirectory: &isDir),
+              !isDir.boolValue else {
             return nil
         }
-
-        try? fm.startDownloadingUbiquitousItem(at: url)
-
-        let deadline = Date().addingTimeInterval(15)
-        while Date() < deadline {
-            if let s = try? url.resourceValues(
-                    forKeys: [.ubiquitousItemDownloadingStatusKey]),
-               s.ubiquitousItemDownloadingStatus == .current,
-               let d = try? Data(contentsOf: url), !d.isEmpty {
-                return url
-            }
-            Thread.sleep(forTimeInterval: 0.3)
-        }
-        return nil
+        return target
     }
 
-    /// 从 URL 包装里解出 file:// 目标。兼容 bplist / 纯文本。
-    private static func decodeFileURL(_ data: Data) -> URL? {
+    private func finishStagingCopy(_ src: URL) {
+        let name = safeName(src.lastPathComponent)
+        let staged = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sb-\(UUID().uuidString)-\(name)")
+        do {
+            try FileManager.default.copyItem(at: src, to: staged)
+        } catch {
+            return
+        }
+        finishStaging(staged, name: name)
+    }
+
+    /// 校验大小后进入上传。2.6.2 的原逻辑。
+    private func finishStaging(_ staged: URL, name: String) {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: staged.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else {
+            try? FileManager.default.removeItem(at: staged)
+            showResult(ok: false, title: "文件为空", detail: name)
+            return
+        }
+
+        pendingFile = staged
+        pendingName = name
+        pendingSize = size
+        candidates = SBStore.candidates
+        attemptIndex = 0
+        uploadNext()
+    }
+
+    /// loadItem 给回来的东西类型不固定：URL / NSURL / Data(bplist 或纯文本) / String
+    private static func decodeFileURLItem(_ item: Any?) -> URL? {
+        if let u = item as? URL { return u.isFileURL ? u : nil }
+        if let u = item as? NSURL { return u.isFileURL ? (u as URL) : nil }
+        if let s = item as? String, let u = URL(string: s), u.isFileURL { return u }
+        guard let d = item as? Data, !d.isEmpty else { return nil }
+
         if let plist = try? PropertyListSerialization.propertyList(
-            from: data, options: [], format: nil),
+            from: d, options: [], format: nil),
            let u = firstFileURL(in: plist) {
             return u
         }
-        if let text = String(data: data, encoding: .utf8) {
+        if let text = String(data: d, encoding: .utf8) {
             let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if let u = URL(string: t), u.isFileURL { return u }
         }
@@ -358,7 +401,7 @@ class ShareViewController: UIViewController {
             }
         }
         if let d = value as? Data {
-            return decodeFileURL(d)
+            return decodeFileURLItem(d)
         }
         return nil
     }
