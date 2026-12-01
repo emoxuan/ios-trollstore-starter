@@ -33,6 +33,8 @@ class ShareViewController: UIViewController {
     private var pendingSize: Int64 = 0
     private var attemptIndex = 0
     private var candidates: [String] = []
+    /// 失败自动弹诊断只弹一次
+    private var autoDiagShown = false
 
     private lazy var session: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -61,7 +63,13 @@ class ShareViewController: UIViewController {
     private func setupUI() {
         view.backgroundColor = .systemBackground
 
+        // 分享面板只给半个屏幕，内容必须能滚。原来只用 UIScrollView +
+        // 一个宽高自适应 stack，当 detailLabel 文字变长时，
+        // 下面的按钮会被推到可视区之外 —— 用户看不到「诊断」和「关闭」。
+        // 这里把 scroll 的 contentLayoutGuide 真正接上，并把
+        // 诊断/关闭放进底部固定栏，任何情况下都能点到。
         scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.alwaysBounceVertical = true
         view.addSubview(scroll)
 
         stack.axis = .vertical
@@ -95,28 +103,49 @@ class ShareViewController: UIViewController {
         closeButton.titleLabel?.font = .systemFont(ofSize: 17, weight: .medium)
         closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
 
-        diagButton.setTitle("诊断：这次分享拿到了什么", for: .normal)
+        // 把版本号直接写在按钮上，一眼能确认装的是哪一版 ——
+        // 之前排查时最麻烦的就是「不知道用户装的是新版还是旧版」
+        let v = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?"
+        diagButton.setTitle("诊断（v\(v)）", for: .normal)
         diagButton.titleLabel?.font = .systemFont(ofSize: 14)
         diagButton.setTitleColor(.secondaryLabel, for: .normal)
         diagButton.addTarget(self, action: #selector(diagTapped), for: .touchUpInside)
 
         configBox = buildConfigBox()
 
-        [iconView, titleLabel, statusLabel, progressBar, configBox, detailLabel,
-         diagButton, closeButton]
+        [iconView, titleLabel, statusLabel, progressBar, configBox, detailLabel]
             .forEach { stack.addArrangedSubview($0) }
+
+        // 底部固定栏：诊断 + 关闭
+        let bottomBar = UIStackView(arrangedSubviews: [diagButton, closeButton])
+        bottomBar.axis = .vertical
+        bottomBar.spacing = 6
+        bottomBar.alignment = .fill
+        bottomBar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(bottomBar)
 
         NSLayoutConstraint.activate([
             scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+            scroll.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -8),
 
-            stack.topAnchor.constraint(equalTo: scroll.topAnchor, constant: 24),
-            stack.leadingAnchor.constraint(equalTo: scroll.leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(equalTo: scroll.trailingAnchor, constant: -24),
-            stack.bottomAnchor.constraint(equalTo: scroll.bottomAnchor, constant: -24),
-            stack.widthAnchor.constraint(equalTo: scroll.widthAnchor, constant: -48)
+            // 关键：把 contentLayoutGuide 接上，滚动区才有真实高度
+            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor,
+                                       constant: 20),
+            stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor,
+                                           constant: 24),
+            stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor,
+                                            constant: -24),
+            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor,
+                                          constant: -20),
+            stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor,
+                                         constant: -48),
+
+            bottomBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
+            bottomBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
+            bottomBar.bottomAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12)
         ])
     }
 
@@ -208,6 +237,13 @@ class ShareViewController: UIViewController {
             if !ok && !SBStore.ready {
                 self.configBox.isHidden = false
             }
+
+            // 失败时自动弹一次诊断，用户不用去找按钮。
+            // 只弹一次，避免用户点重试时反复打断。
+            if !ok && !self.autoDiagShown {
+                self.autoDiagShown = true
+                self.diagTapped()
+            }
         }
     }
 
@@ -224,6 +260,9 @@ class ShareViewController: UIViewController {
             return
         }
 
+        note("provider 类型: " + provider.registeredTypeIdentifiers.joined(separator: ", "))
+        note("suggestedName: " + (provider.suggestedName ?? "(无)"))
+
         // 从「文件」App 分享出来的是 public.file-url，必须单独走 loadItem。
         //
         // 这里踩过一个坑：原来对 public.file-url 也调 loadFileRepresentation，
@@ -233,9 +272,12 @@ class ShareViewController: UIViewController {
         // loadFileRepresentation 只适合「数据本身就是文件内容」的类型
         // （图片、影片、PDF、data），不适合 file-url 这种「指向文件的引用」。
         if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            note("路线: file-url / loadItem")
             loadFileURLItem(provider)
             return
         }
+
+        note("路线: loadFileRepresentation")
 
         let order: [UTType] = [.image, .movie, .pdf, .audio, .data]
         guard let type = order.first(where: {
@@ -244,6 +286,7 @@ class ShareViewController: UIViewController {
             showResult(ok: false, title: "不支持的类型", detail: "无法识别这个文件")
             return
         }
+        note("选用类型: " + type.identifier)
 
         provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { [weak self] url, error in
             guard let self else { return }
@@ -252,6 +295,7 @@ class ShareViewController: UIViewController {
                                 detail: error?.localizedDescription ?? "未拿到文件地址")
                 return
             }
+            self.note("loadFileRepresentation -> \(url.lastPathComponent)")
             self.stageAndUpload(src: url)
         }
     }
@@ -306,22 +350,13 @@ class ShareViewController: UIViewController {
     private func finishStaging(staged: URL, name: String) {
         // 安全网：有的 provider 只肯给 public.data，内容其实还是那条 file:// 地址。
         // 暂存下来的东西如果很小、且解码得出一个 file:// URL，就改读真正的文件。
-        if let target = Self.peelURLWrapper(at: staged) {
-            try? FileManager.default.removeItem(at: staged)
-            stageAndUpload(src: target)
-            return
-        }
-
-        let attrs = try? FileManager.default.attributesOfItem(atPath: staged.path)
-        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-
-        // 解得出 URL 但常规方式读不到 → 再试安全作用域 + 文件协调（iCloud 占位文件
-        // 要靠 coordination 才会触发下载）。还是不行就明确告诉用户卡在哪，
-        // 不要再把一个叫 "file URL" 的垃圾传上去。
         if let target = Self.peekURLWrapper(at: staged) {
+            note("检测到 URL 包装，目标: \(target.lastPathComponent)")
+
             try? FileManager.default.removeItem(at: staged)
 
             if let (_, data) = Self.readFileAt(url: target) {
+                note("readFileAt 成功，\(data.count) 字节")
                 let realName = safeName(target.lastPathComponent)
                 let tmp = FileManager.default.temporaryDirectory
                     .appendingPathComponent("sb-\(UUID().uuidString)-\(realName)")
@@ -335,6 +370,7 @@ class ShareViewController: UIViewController {
                 return
             }
 
+            note("readFileAt 失败（三种读法都不通）")
             let realName = safeName(target.lastPathComponent)
             showResult(ok: false,
                        title: "读不到这个文件",
@@ -342,7 +378,17 @@ class ShareViewController: UIViewController {
                              + "扩展拿到的是一条地址，不是文件内容：\n"
                              + "\(target.path)\n\n"
                              + "如果它在 iCloud Drive 里，请先在「文件」App 里"
-                             + "打开一次让它下载到本机，再重新分享。")
+                             + "打开一次让它下载到本机，再重新分享。\n\n"
+                             + "点下面的「诊断」可以看到完整信息。")
+            return
+        }
+
+        let attrs = try? FileManager.default.attributesOfItem(atPath: staged.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+
+        guard size > 0 else {
+            try? FileManager.default.removeItem(at: staged)
+            showResult(ok: false, title: "文件为空", detail: name)
             return
         }
 
@@ -415,7 +461,27 @@ class ShareViewController: UIViewController {
     /// 为什么需要它：provider 报什么 UTI、loadItem 给回什么类型，
     /// 只有在真机上分享真文件才知道。与其反复猜，不如让扩展自己说。
     @objc private func diagTapped() {
+        let text = buildDiagnostics()
+
+        // 用 alert 而不是塞进 detailLabel：detailLabel 在滚动区里，
+        // 内容一长就被推到看不见的地方，之前就是这个原因让用户找不到输出。
+        let alert = UIAlertController(title: "这次分享拿到了什么", message: text,
+                                      preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "关闭", style: .cancel))
+        alert.addAction(UIAlertAction(title: "复制", style: .default) { _ in
+            UIPasteboard.general.string = text
+        })
+        present(alert, animated: true)
+
+        print("[ShareBridge 诊断]\n" + text)
+    }
+
+    /// 把这次分享的原始信息整理成一段文字。
+    private func buildDiagnostics() -> String {
         var lines: [String] = []
+
+        let v = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?"
+        lines.append("版本 \(v)")
 
         if let items = extensionContext?.inputItems as? [NSExtensionItem] {
             lines.append("NSExtensionItem: \(items.count) 个")
@@ -439,42 +505,34 @@ class ShareViewController: UIViewController {
             lines.append("  #\(i) \(p.registeredTypeIdentifiers.joined(separator: ", "))")
             let probes: [UTType] = [.fileURL, .image, .movie, .pdf, .audio, .data,
                                     .item, .content]
-            for t in probes where p.hasItemConformingToTypeIdentifier(t.identifier) {
-                lines.append("    符合 \(t.identifier)")
+            let hits = probes.filter { p.hasItemConformingToTypeIdentifier($0.identifier) }
+                             .map { $0.identifier }
+            if !hits.isEmpty {
+                lines.append("    符合: \(hits.joined(separator: ", "))")
             }
             if let s = p.suggestedName, !s.isEmpty {
                 lines.append("    suggestedName: \(s)")
             }
         }
 
-        let text = lines.joined(separator: "\n")
-        detailLabel.text = text
-        print("[ShareBridge 诊断]\n" + text)
+        if let last = lastDiag, !last.isEmpty {
+            lines.append("")
+            lines.append("读取过程:")
+            lines.append(last)
+        }
+
+        return lines.joined(separator: "\n")
     }
 
-    /// 判断暂存文件是不是「一条 file:// 地址被当成文件存下来了」，是则返回真实文件。
-    ///
-    /// 这里要求目标**真的存在**。iCloud Drive 里的文件
-    /// （/private/var/mobile/Library/Mobile Documents/com~apple~CloudDocs/...）
-    /// 在扩展沙盒里往往 fileExists 返回 false —— 没下载到本机，
-    /// 或者扩展没有那个容器的读取权限。
-    /// 这种情况下不能装作成功，要让调用方拿到 URL 去报清楚的错误。
-    private static func peelURLWrapper(at staged: URL) -> URL? {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: staged.path),
-              let n = (attrs[.size] as? NSNumber)?.intValue,
-              n > 0, n <= 8192,
-              let data = try? Data(contentsOf: staged) else {
-            return nil
+    /// 记录读取各步骤的结论，诊断时一并显示。
+    private var lastDiag: String?
+    private func note(_ s: String) {
+        if let cur = lastDiag, !cur.isEmpty {
+            lastDiag = cur + "\n" + s
+        } else {
+            lastDiag = s
         }
-        guard let target = decodeFileURL(data), target.path != staged.path else {
-            return nil
-        }
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: target.path, isDirectory: &isDir),
-              !isDir.boolValue else {
-            return nil
-        }
-        return target
+        print("[ShareBridge] " + s)
     }
 
     /// 只解出 URL，不要求文件存在。用于在失败时给出真实文件名和有意义的错误。
