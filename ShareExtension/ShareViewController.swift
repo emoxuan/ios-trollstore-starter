@@ -18,6 +18,7 @@ class ShareViewController: UIViewController {
     private let detailLabel = UILabel()
     private let progressBar = UIProgressView(progressViewStyle: .default)
     private let closeButton = UIButton(type: .system)
+    private let versionLabel = UILabel()
 
     // 内嵌配置控件
     private let lanField = UITextField()
@@ -25,6 +26,7 @@ class ShareViewController: UIViewController {
     private let tokenField = UITextField()
     private let saveButton = UIButton(type: .system)
     private let diagButton = UIButton(type: .system)
+    private let pickButton = UIButton(type: .system)
     private var configBox: UIStackView!
 
     private var uploadTask: URLSessionUploadTask?
@@ -103,17 +105,29 @@ class ShareViewController: UIViewController {
         closeButton.titleLabel?.font = .systemFont(ofSize: 17, weight: .medium)
         closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
 
-        // 把版本号直接写在按钮上，一眼能确认装的是哪一版 ——
-        // 之前排查时最麻烦的就是「不知道用户装的是新版还是旧版」
+        // 版本号做成正文里一行常显文字。
+        // 之前只在诊断按钮标题里带版本，而按钮被布局问题挡住时
+        // 连"我装的是哪一版"都判断不了。
         let v = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?"
-        diagButton.setTitle("诊断（v\(v)）", for: .normal)
+        versionLabel.text = "ShareBridge 扩展 v\(v)"
+        versionLabel.font = .systemFont(ofSize: 11)
+        versionLabel.textColor = .tertiaryLabel
+        versionLabel.textAlignment = .center
+
+        diagButton.setTitle("诊断信息", for: .normal)
         diagButton.titleLabel?.font = .systemFont(ofSize: 14)
         diagButton.setTitleColor(.secondaryLabel, for: .normal)
         diagButton.addTarget(self, action: #selector(diagTapped), for: .touchUpInside)
 
+        pickButton.setTitle("手动选文件", for: .normal)
+        pickButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
+        pickButton.setTitleColor(.systemBlue, for: .normal)
+        pickButton.addTarget(self, action: #selector(pickFileTapped), for: .touchUpInside)
+        pickButton.isHidden = true   // 读失败时才显示
+
         configBox = buildConfigBox()
 
-        [iconView, titleLabel, statusLabel, progressBar, configBox, detailLabel]
+        [versionLabel, iconView, titleLabel, statusLabel, progressBar, configBox, detailLabel]
             .forEach { stack.addArrangedSubview($0) }
 
         // 底部固定栏：诊断 + 关闭
@@ -123,6 +137,10 @@ class ShareViewController: UIViewController {
         bottomBar.alignment = .fill
         bottomBar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(bottomBar)
+
+        // 「手动选文件」浮在内容上方，读失败时出现
+        pickButton.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(pickButton)
 
         NSLayoutConstraint.activate([
             scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
@@ -145,7 +163,10 @@ class ShareViewController: UIViewController {
             bottomBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
             bottomBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
             bottomBar.bottomAnchor.constraint(
-                equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12)
+                equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
+
+            pickButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            pickButton.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -10)
         ])
     }
 
@@ -372,14 +393,15 @@ class ShareViewController: UIViewController {
 
             note("readFileAt 失败（三种读法都不通）")
             let realName = safeName(target.lastPathComponent)
+            // 显示「手动选文件」按钮，用户点一下就能绕过 iCloud 占位符问题
+            pickButton.isHidden = false
             showResult(ok: false,
                        title: "读不到这个文件",
                        detail: "\(realName)\n\n"
                              + "扩展拿到的是一条地址，不是文件内容：\n"
                              + "\(target.path)\n\n"
-                             + "如果它在 iCloud Drive 里，请先在「文件」App 里"
-                             + "打开一次让它下载到本机，再重新分享。\n\n"
-                             + "点下面的「诊断」可以看到完整信息。")
+                             + "点上面的「手动选文件」重新选一次即可\n"
+                             + "（会触发 iCloud 下载，选中后一定能读到）")
             return
         }
 
@@ -533,6 +555,25 @@ class ShareViewController: UIViewController {
             lastDiag = s
         }
         print("[ShareBridge] " + s)
+    }
+
+    /// 兜底入口：直接在扩展里选一遍文件。
+    ///
+    /// 为什么需要它：iCloud Drive 里的文件被系统「驱逐」后本地只剩占位符，
+    /// 分享进来的 NSItemProvider 只会给出一条 file:// 地址（包装成 bplist），
+    /// 扩展隔着沙盒读不到真实内容 —— 实测同一个文件 23:08 失败、23:09 成功，
+    /// 就是因为它刚好被下载到本机了。
+    ///
+    /// UIDocumentPicker 是被授权的外部入口，选中的 URL 一定可读，
+    /// 而且会触发 iCloud 按需下载，所以它是最可靠的兜底。
+    @objc private func pickFileTapped() {
+        // asCopy: true 让系统先把文件拷进扩展沙盒，省掉安全作用域那堆事
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: [.item], asCopy: true)
+        picker.delegate = self
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        present(picker, animated: true)
     }
 
     /// 只解出 URL，不要求文件存在。用于在失败时给出真实文件名和有意义的错误。
@@ -690,5 +731,24 @@ class ShareViewController: UIViewController {
         uploadTask?.cancel()
         if let f = pendingFile { try? FileManager.default.removeItem(at: f) }
         extensionContext?.completeRequest(returningItems: [], completionHandler: nil)
+    }
+}
+
+// MARK: - 手动选文件
+
+extension ShareViewController: UIDocumentPickerDelegate {
+    func documentPicker(_ controller: UIDocumentPickerViewController,
+                        didPickDocumentsAt urls: [URL]) {
+        guard let url = urls.first else { return }
+        note("手动选择: \(url.lastPathComponent)")
+        pickButton.isHidden = true
+        statusLabel.text = "正在读取文件…"
+        statusLabel.textColor = .label
+        // asCopy: true 时系统已经把文件拷进沙盒，直接读即可
+        stageAndUpload(src: url)
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        note("手动选择被取消")
     }
 }
