@@ -368,6 +368,7 @@ struct DiagnosticsView: View {
     @State private var filter = 0
     @State private var snapshot = ""
     @State private var timer: Timer?
+    @State private var exportURL: URL?
 
     private let filters = ["全部", "警告+错误", "只看错误", "网络"]
 
@@ -413,9 +414,10 @@ struct DiagnosticsView: View {
                     Button("关闭") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    ShareLink(item: exportFile()) {
-                        Text("导出")
-                    }
+                    // 不能直接 ShareLink(item: exportFile()) —— 那会在每次
+                    // body 重算时都写一遍文件（这里每秒刷新一次）。
+                    // 改成点击时才生成，再用 sheet 弹出。
+                    Button("导出") { exportURL = makeExportFile() }
                 }
             }
         }
@@ -429,6 +431,19 @@ struct DiagnosticsView: View {
         .onDisappear {
             timer?.invalidate()
             timer = nil
+        }
+        // 切过滤档要立刻生效，不能等下一个 tick
+        .onChange(of: filter) { _ in
+            rebuild()
+        }
+        // 有网址就用系统分享面板；导出完清空，下次点击重新生成
+        .sheet(isPresented: Binding(
+            get: { exportURL != nil },
+            set: { if !$0 { exportURL = nil } }
+        )) {
+            if let u = exportURL {
+                ShareSheet(url: u)
+            }
         }
     }
 
@@ -466,7 +481,7 @@ struct DiagnosticsView: View {
     }
 
     /// 导出成有名字的 .txt，避免存到「文件」里变成「文本」
-    private func exportFile() -> URL {
+    private func makeExportFile() -> URL {
         let df = DateFormatter()
         df.dateFormat = "yyyyMMdd-HHmmss"
         let name = "ShareBridge诊断-v\(SBUpdater.currentVersion)-\(df.string(from: Date())).txt"
@@ -481,6 +496,21 @@ struct DiagnosticsView: View {
         try? body.write(to: url, atomically: true, encoding: .utf8)
         return url
     }
+}
+
+/// 用 UIActivityViewController 分享一个文件 URL
+///
+/// 为什么不用 SwiftUI 的 ShareLink：ShareLink(item:) 在 body 重算时
+/// 会对 item 求值，而这个页面每秒刷新一次，会反复写文件。
+/// 用按钮 + sheet 只在用户点击时生成一次。
+struct ShareSheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }
 
 // MARK: - 选择器
