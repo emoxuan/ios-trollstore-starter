@@ -356,34 +356,130 @@ final class PreviewURLItem: NSObject, QLPreviewItem {
 
 // MARK: - 诊断
 
+/// 全量抓包日志界面
+///
+/// 数据源是 Shared/SBLog.swift —— 和分享扩展同一套日志系统，
+/// 所以 App 里能看到自己发的请求，也能看到扩展留的记录（同一个 App Group 文件）。
 struct DiagnosticsView: View {
+    /// 旧接口保留：外部仍可传一段现成文本
     let text: String
+
     @Environment(\.dismiss) private var dismiss
-    @State private var copied = false
+    @State private var filter = 0
+    @State private var snapshot = ""
+    @State private var timer: Timer?
+
+    private let filters = ["全部", "警告+错误", "只看错误", "网络"]
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                Text(text)
-                    .font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
+            VStack(spacing: 0) {
+                Picker("", selection: $filter) {
+                    ForEach(0..<filters.count, id: \.self) { i in
+                        Text(filters[i]).tag(i)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+
+                ScrollView {
+                    Text(snapshot)
+                        .font(.system(size: 10, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                }
+
+                HStack {
+                    Text("日志 \(SBLog.fileSizeText)")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                    Spacer()
+                    Button("清空") {
+                        SBLog.clear()
+                        rebuild()
+                    }
+                    .font(.system(size: 11))
+                    .foregroundStyle(.red)
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 6)
             }
-            .navigationTitle("诊断信息")
+            .navigationTitle("抓包日志")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(copied ? "已复制" : "复制") {
-                        UIPasteboard.general.string = text
-                        copied = true
+                    ShareLink(item: exportFile()) {
+                        Text("导出")
                     }
                 }
             }
         }
+        .onAppear {
+            rebuild()
+            timer?.invalidate()
+            timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
+                rebuild()
+            }
+        }
+        .onDisappear {
+            timer?.invalidate()
+            timer = nil
+        }
+    }
+
+    private func rebuild() {
+        let all = SBLog.recent(limit: 2000).map { $0.formatted }
+
+        let keep: [String]
+        switch filter {
+        case 1: keep = all.filter { $0.contains(" WRN ") || $0.contains(" ERR ") }
+        case 2: keep = all.filter { $0.contains(" ERR ") }
+        case 3: keep = all.filter { $0.contains("[http]") }
+        default: keep = all
+        }
+
+        var out = "ShareBridge \(SBUpdater.currentVersion)   \(ProcessInfo.processInfo.operatingSystemVersionString)\n"
+        out += "日志文件 \(SBLog.fileSizeText)   内存 \(all.count) 行\n"
+        out += String(repeating: "─", count: 44) + "\n"
+
+        if keep.isEmpty {
+            out += "(当前过滤条件下没有日志)\n\n"
+            out += "提示：\n"
+            out += "· 所有接口都会记录，包括 ping / upload / chunk /\n"
+            out += "  chunk-complete / uploads / delete / file\n"
+            out += "· 想给作者看，点右上角「导出」\n"
+            // 没有日志时把旧的文本模式内容带上，保证老调用方不空手而归
+            if !text.isEmpty {
+                out += "\n" + String(repeating: "─", count: 44) + "\n"
+                out += text
+            }
+        } else {
+            out += keep.joined(separator: "\n")
+        }
+
+        if out != snapshot { snapshot = out }
+    }
+
+    /// 导出成有名字的 .txt，避免存到「文件」里变成「文本」
+    private func exportFile() -> URL {
+        let df = DateFormatter()
+        df.dateFormat = "yyyyMMdd-HHmmss"
+        let name = "ShareBridge诊断-v\(SBUpdater.currentVersion)-\(df.string(from: Date())).txt"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+
+        let header = "ShareBridge 诊断\n"
+            + "版本 \(SBUpdater.currentVersion)\n"
+            + "系统 \(ProcessInfo.processInfo.operatingSystemVersionString)\n"
+            + "时间 \(Date())\n"
+
+        let body = SBLog.exportText(header: header)
+        try? body.write(to: url, atomically: true, encoding: .utf8)
+        return url
     }
 }
 

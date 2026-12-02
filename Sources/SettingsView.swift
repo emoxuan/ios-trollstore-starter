@@ -32,7 +32,12 @@ struct SettingsView: View {
                         Button {
                             m.showDiagnostics = true
                         } label: {
-                            Label("诊断信息", systemImage: "stethoscope")
+                            Label("抓包日志", systemImage: "waveform.path.ecg")
+                        }
+                        Button {
+                            UIPasteboard.general.string = m.diagnosticText()
+                        } label: {
+                            Label("复制诊断摘要", systemImage: "doc.on.doc")
                         }
                     } label: {
                         ZStack {

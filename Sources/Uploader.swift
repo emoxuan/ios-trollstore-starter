@@ -34,6 +34,59 @@ final class SBUploader {
         let ok: Bool
     }
 
+    // MARK: - 全量抓包（SBLog）
+
+    /// 记一条请求。headers 里 X-Token 只打前 4 位。
+    private func capReq(_ method: String, _ url: URL,
+                        headers: [String: String] = [:],
+                        bodyBytes: Int? = nil) {
+        SBLog.i(SBLog.Cat.http, "→ \(method) \(url.absoluteString)")
+        var parts: [String] = []
+        for (k, v) in headers.sorted(by: { $0.key < $1.key }) {
+            if k.lowercased() == "x-token" {
+                parts.append("\(k)=\(v.prefix(4))...(len=\(v.count))")
+            } else {
+                parts.append("\(k)=\(v)")
+            }
+        }
+        if !parts.isEmpty {
+            SBLog.i(SBLog.Cat.http, "   headers: " + parts.joined(separator: " "))
+        }
+        if let n = bodyBytes {
+            SBLog.i(SBLog.Cat.http, "   body: \(n) B")
+        }
+    }
+
+    /// 记一条响应。响应头全打，体打前 400 字节。
+    private func capResp(_ url: URL, status: Int,
+                         headers: [AnyHashable: Any]?,
+                         body: Data?) {
+        SBLog.i(SBLog.Cat.http, "← 状态码 \(status)")
+        if let h = headers {
+            for (k, v) in h {
+                SBLog.d(SBLog.Cat.http, "   resp header \(k): \(v)")
+            }
+        }
+        if let b = body, !b.isEmpty {
+            let s = String(data: b, encoding: .utf8) ?? "(非 UTF-8)"
+            SBLog.i(SBLog.Cat.http, "   响应体 \(b.count) B: \(s.prefix(400))")
+        } else {
+            SBLog.i(SBLog.Cat.http, "   响应体: 空")
+        }
+    }
+
+    /// 记一条网络错误，含完整 NSError 链
+    private func capErr(_ url: URL, _ err: NSError) {
+        SBLog.e(SBLog.Cat.http, "← 网络错误 \(url.absoluteString)")
+        SBLog.e(SBLog.Cat.http, "   domain=\(err.domain) code=\(err.code) \(err.localizedDescription)")
+        if let u = err.userInfo[NSUnderlyingErrorKey] as? NSError {
+            SBLog.e(SBLog.Cat.http, "   underlying [\(u.domain) \(u.code)] \(u.localizedDescription)")
+        }
+        if let f = err.userInfo[NSURLErrorFailingURLErrorKey] {
+            SBLog.e(SBLog.Cat.http, "   failingURL=\(f)")
+        }
+    }
+
     private(set) var traces: [Trace] = []
     private let traceQueue = DispatchQueue(label: "sb.trace")
 
@@ -86,6 +139,12 @@ final class SBUploader {
         return f.string(from: d)
     }
 
+    /// 取文件大小，失败返回 0
+    private static func fileSize(_ url: URL) -> Int64 {
+        let a = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return (a?[.size] as? NSNumber)?.int64Value ?? 0
+    }
+
     // MARK: - 探活
 
     struct PingResult {
@@ -97,15 +156,18 @@ final class SBUploader {
 
     func ping(_ base: String, completion: @escaping (PingResult) -> Void) {
         guard let url = URL(string: base + "/api/ping") else {
+            SBLog.e(SBLog.Cat.http, "ping: URL 构造失败 base=\(base)")
             completion(PingResult(base: base, ok: false, host: nil, message: "地址无效"))
             return
         }
         var req = URLRequest(url: url)
         req.timeoutInterval = 10
         req.setValue(SBStore.token, forHTTPHeaderField: "X-Token")
+        capReq("GET", url, headers: req.allHTTPHeaderFields ?? [:])
 
         session.dataTask(with: req) { [weak self] data, resp, err in
             if let e = err as NSError? {
+                self?.capErr(url, e)
                 let msg = Self.describe(e)
                 self?.log(Trace(time: Date(), method: "GET", url: url.absoluteString,
                                 status: "失败", detail: msg, ok: false))
@@ -113,6 +175,9 @@ final class SBUploader {
                 return
             }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            self?.capResp(url, status: code,
+                          headers: (resp as? HTTPURLResponse)?.allHeaderFields,
+                          body: data)
             if code == 200, let d = data,
                let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
                 self?.log(Trace(time: Date(), method: "GET", url: url.absoluteString,
@@ -219,14 +284,21 @@ final class SBUploader {
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         req.setValue("iPhone", forHTTPHeaderField: "X-Device")
 
+        SBLog.i(SBLog.Cat.http, "upload: name='\(filename)' size=\(Self.fileSize(fileURL)) B")
+        SBLog.i(SBLog.Cat.http, "   candidate 顺序: \(list)")
+        capReq("POST", url, headers: req.allHTTPHeaderFields ?? [:],
+               bodyBytes: Int(Self.fileSize(fileURL)))
+
         let task = session.uploadTask(with: req, fromFile: fileURL) { [weak self] data, resp, err in
             guard let self else { return }
 
             if let e = err as NSError? {
+                self.capErr(url, e)
                 let msg = Self.describe(e)
                 self.log(Trace(time: Date(), method: "POST", url: url.absoluteString,
                                status: "失败", detail: msg, ok: false))
                 if e.domain == NSURLErrorDomain, index + 1 < list.count {
+                    SBLog.w(SBLog.Cat.http, "换下一个地址重试")
                     self.attemptUpload(list: list, index: index + 1, fileURL: fileURL,
                                        filename: filename, progress: progress, completion: completion)
                     return
@@ -237,6 +309,9 @@ final class SBUploader {
 
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let body = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            self.capResp(url, status: code,
+                         headers: (resp as? HTTPURLResponse)?.allHeaderFields,
+                         body: data)
 
             if code == 200, let d = data,
                let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
@@ -311,13 +386,22 @@ final class SBUploader {
             var req = URLRequest(url: url)
             req.timeoutInterval = 8
             req.setValue(SBStore.token, forHTTPHeaderField: "X-Token")
+            self.capReq("GET", url, headers: req.allHTTPHeaderFields ?? [:])
 
             session.dataTask(with: req) { data, resp, err in
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if let e = err as NSError? {
+                    self.capErr(url, e)
+                } else {
+                    self.capResp(url, status: code,
+                                 headers: (resp as? HTTPURLResponse)?.allHeaderFields,
+                                 body: nil)
+                }
                 if err == nil, code == 200 {
                     self.rememberGood(base)
                     completion(base)
                 } else {
+                    SBLog.w(SBLog.Cat.http, "resolveBase: \(base) 不可用，试下一个")
                     attempt(i + 1)
                 }
             }.resume()
@@ -531,6 +615,16 @@ final class SBUploader {
             req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
             req.httpBody = data
 
+            // 分块很多时不能每块都记完整日志，会淹掉。只记每 10 块 + 首末块。
+            let verbose = (i == 0 || i == total - 1 || i % 10 == 0)
+            if verbose {
+                capReq("POST", url,
+                       headers: ["X-Token": SBStore.token,
+                                 "Content-Type": "application/octet-stream"],
+                       bodyBytes: data.count)
+                SBLog.i(SBLog.Cat.http, "   分块 \(i + 1)/\(total) offset=\(offset) len=\(len)")
+            }
+
             URLSession.shared.dataTask(with: req) { respData, resp, err in
                 if self.isCancelled {
                     cleanup()
@@ -539,6 +633,11 @@ final class SBUploader {
                 }
 
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if verbose || code != 200 {
+                    self.capResp(url, status: code,
+                                 headers: (resp as? HTTPURLResponse)?.allHeaderFields,
+                                 body: respData)
+                }
                 var chunkOK = false
                 if code == 200, let d = respData,
                    let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
@@ -562,6 +661,11 @@ final class SBUploader {
                 // 失败重试 2 次，仍不行就报错
                 if retried < 2 {
                     retried += 1
+                    if let e = err as NSError? {
+                        self.capErr(url, e)
+                    } else {
+                        SBLog.e(SBLog.Cat.http, "分块 \(i + 1)/\(total) HTTP \(code)")
+                    }
                     let msg = err != nil
                         ? Self.describe(err! as NSError)
                         : "HTTP \(code)"
@@ -573,6 +677,7 @@ final class SBUploader {
 
                 cleanup()
                 let body = respData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                SBLog.e(SBLog.Cat.http, "分块 \(i + 1)/\(total) 最终失败 HTTP \(code): \(body.prefix(160))")
                 completion(.failure(SBError.serverRejected(
                     code, "第 \(i + 1)/\(total) 块失败 \(body.prefix(80))")))
             }.resume()
@@ -604,14 +709,21 @@ final class SBUploader {
         req.setValue(SBStore.token, forHTTPHeaderField: "X-Token")
         req.setValue("0", forHTTPHeaderField: "Content-Length")
 
+        SBLog.i(SBLog.Cat.http, "分块合并: uploadId=\(session.uploadId) name=\(filename) size=\(size)")
+        capReq("POST", url, headers: req.allHTTPHeaderFields ?? [:], bodyBytes: 0)
+
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
             guard let self else { return }
             if let e = err as NSError? {
+                self.capErr(url, e)
                 completion(.failure(SBError.network(Self.describe(e))))
                 return
             }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let body = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            self.capResp(url, status: code,
+                         headers: (resp as? HTTPURLResponse)?.allHeaderFields,
+                         body: data)
 
             if code == 200, let d = data,
                let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
@@ -661,10 +773,12 @@ final class SBUploader {
         var req = URLRequest(url: url)
         req.timeoutInterval = 20
         req.setValue(SBStore.token, forHTTPHeaderField: "X-Token")
+        capReq("GET", url, headers: req.allHTTPHeaderFields ?? [:])
 
         session.dataTask(with: req) { [weak self] data, resp, err in
             guard let self else { return }
             if let e = err as NSError? {
+                self.capErr(url, e)
                 let msg = Self.describe(e)
                 self.log(Trace(time: Date(), method: "GET", url: url.absoluteString,
                                status: "失败", detail: msg, ok: false))
@@ -672,6 +786,9 @@ final class SBUploader {
                 return
             }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            self.capResp(url, status: code,
+                         headers: (resp as? HTTPURLResponse)?.allHeaderFields,
+                         body: data)
             guard code == 200, let d = data,
                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                   let items = obj["items"] as? [[String: Any]] else {
@@ -719,9 +836,14 @@ final class SBUploader {
         let payload: [String: Any] = ["id": id, "remove_file": removeFile]
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
+        SBLog.i(SBLog.Cat.http, "delete: id=\(id) removeFile=\(removeFile)")
+        capReq("POST", url, headers: req.allHTTPHeaderFields ?? [:],
+               bodyBytes: req.httpBody?.count ?? 0)
+
         session.dataTask(with: req) { [weak self] data, resp, err in
             guard let self else { return }
             if let e = err as NSError? {
+                self.capErr(url, e)
                 let msg = Self.describe(e)
                 self.log(Trace(time: Date(), method: "POST", url: url.absoluteString,
                                status: "失败", detail: msg, ok: false))
@@ -729,6 +851,9 @@ final class SBUploader {
                 return
             }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            self.capResp(url, status: code,
+                         headers: (resp as? HTTPURLResponse)?.allHeaderFields,
+                         body: data)
             let obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             let ok = (obj?["ok"] as? Bool) ?? false
 
