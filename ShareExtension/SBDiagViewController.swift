@@ -140,7 +140,25 @@ final class SBDiagViewController: UIViewController {
 
         let text = SBLog.exportText(header: header)
 
-        let av = UIActivityViewController(activityItems: [text], applicationActivities: nil)
+        // 分享字符串时系统只按 UTType 猜名字，存到「文件」里就变成
+        // 一个叫「文本」的文件。改成先写成一个名字明确的 .txt 再分享 URL，
+        // 文件名就能保留下来。
+        let df = DateFormatter()
+        df.dateFormat = "yyyyMMdd-HHmmss"
+        let name = "ShareBridge诊断-v\(v)-\(df.string(from: Date())).txt"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            presentShare(items: [url])
+        } catch {
+            SBLog.error(SBLog.Cat.ui, "诊断文本写临时文件失败，退回纯文本分享", error)
+            presentShare(items: [text])
+        }
+    }
+
+    private func presentShare(items: [Any]) {
+        let av = UIActivityViewController(activityItems: items, applicationActivities: nil)
         // iPad 上要指定 popover 锚点，否则崩溃
         if let pop = av.popoverPresentationController {
             pop.barButtonItem = navigationItem.rightBarButtonItem
