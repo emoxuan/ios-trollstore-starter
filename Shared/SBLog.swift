@@ -36,9 +36,18 @@ enum SBLog {
         var formatted: String {
             let f = DateFormatter()
             f.dateFormat = "HH:mm:ss.SSS"
-            return "\(f.string(from: at)) \(level.rawValue) [\(cat)] \(text)"
+            return "\(f.string(from: at)) \(SBLog.procTag) \(level.rawValue) [\(cat)] \(text)"
         }
     }
+
+    /// 谁写的：app / ext
+    ///
+    /// 主 App 和扩展写同一个文件，没有这个标记就分不清哪行是谁的。
+    static let procTag: String = {
+        // 扩展进程的 bundle 是 .appex，主 App 是 .app
+        let b = Bundle.main.bundleURL
+        return b.pathExtension.lowercased() == "appex" ? "EXT" : "APP"
+    }()
 
     // MARK: - 存储
 
@@ -110,6 +119,9 @@ enum SBLog {
     }
 
     /// 完整日志文本（优先读文件，包含重启之前的记录）
+    ///
+    /// **这个才是共享的**：App Group 可用时，主 App 和扩展写同一个
+    /// sb_diag.log，所以这里能读到对方的日志。
     static func exportText(header: String = "") -> String {
         var out = ""
         if !header.isEmpty {
@@ -129,6 +141,46 @@ enum SBLog {
         return out
     }
 
+    /// 界面显示用的文本：**内存 + 文件合并**
+    ///
+    /// 只读内存的话，App 里看不到扩展写的日志（反过来也一样），
+    /// 而用户最需要看的恰恰是「扩展那边发生了什么」。
+    ///
+    /// 合并规则：以文件内容为骨架（含历史），把本进程内存里有但文件里
+    /// 还没落盘的行补在末尾。去重按整行文本比对。
+    static func mergedText(limit: Int = 4000) -> String {
+        let mem = recent(limit: ringLimit).map { $0.formatted }
+
+        let fileURL = self.fileURL
+        var fileLines: [String] = []
+        if let data = try? Data(contentsOf: fileURL),
+           let s = String(data: data, encoding: .utf8) {
+            fileLines = s.split(separator: "\n", omittingEmptySubsequences: true)
+                .map(String.init)
+        }
+
+        // 文件通常已包含内存里的大部分行，先取尾部 limit 行
+        var merged = fileLines
+        if merged.count > limit {
+            merged = Array(merged.suffix(limit))
+        }
+
+        let existing = Set(merged)
+        for l in mem where !existing.contains(l) {
+            merged.append(l)
+        }
+
+        if merged.isEmpty {
+            return mem.joined(separator: "\n")
+        }
+        return merged.joined(separator: "\n")
+    }
+
+    /// 当前进程自己的日志（调试用）
+    static func ownText(limit: Int = 4000) -> String {
+        recent(limit: limit).map { $0.formatted }.joined(separator: "\n")
+    }
+
     /// 文件当前大小（给诊断页显示）
     static var fileSizeText: String {
         let url = fileURL
@@ -137,6 +189,11 @@ enum SBLog {
             return "无"
         }
         return ByteCountFormatter.string(fromByteCount: n.int64Value, countStyle: .file)
+    }
+
+    /// 落盘文件是否落在 App Group 容器里（= 主 App 与扩展共享同一个）
+    static var isSharedFile: Bool {
+        fileURL.path.contains("/Shared/AppGroup/")
     }
 
     static func clear() {

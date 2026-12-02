@@ -448,7 +448,12 @@ struct DiagnosticsView: View {
     }
 
     private func rebuild() {
-        let all = SBLog.recent(limit: 2000).map { $0.formatted }
+        // 用 mergedText 而不是 recent：App Group 可用时，
+        // 主 App 和扩展写同一个 sb_diag.log，合并后在这里能同时看到
+        // APP 和 EXT 两侧的日志。只读内存的话永远只看得到自己。
+        let all = SBLog.mergedText(limit: 3000)
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
 
         let keep: [String]
         switch filter {
@@ -458,8 +463,15 @@ struct DiagnosticsView: View {
         default: keep = all
         }
 
+        let shared = SBLog.isSharedFile
         var out = "ShareBridge \(SBUpdater.currentVersion)   \(ProcessInfo.processInfo.operatingSystemVersionString)\n"
-        out += "日志文件 \(SBLog.fileSizeText)   内存 \(all.count) 行\n"
+        out += "日志文件 \(SBLog.fileSizeText)   共 \(all.count) 行\n"
+        if shared {
+            out += "共享状态：APP 和 EXT 写同一个文件（App Group 可用）\n"
+        } else {
+            out += "共享状态：⚠️ App Group 不可用，各进程写各自的文件\n"
+        }
+        out += "行首 APP/EXT 表示这条日志由谁产生\n"
         out += String(repeating: "─", count: 44) + "\n"
 
         if keep.isEmpty {

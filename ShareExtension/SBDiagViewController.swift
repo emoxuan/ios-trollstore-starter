@@ -96,8 +96,11 @@ final class SBDiagViewController: UIViewController {
     }
 
     private func buildText() -> String {
-        // 优先用内存环形缓冲（增量、快），文件只在需要历史时读
-        let memLines = SBLog.recent(limit: 2000).map { $0.formatted }
+        // 用 mergedText：App Group 可用时主 App 和扩展写同一个文件，
+        // 合并后能看到两侧的日志。只读内存永远只看得到自己。
+        let memLines = SBLog.mergedText(limit: 3000)
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
 
         let keep: [String]
         switch filterIndex {
@@ -110,7 +113,13 @@ final class SBDiagViewController: UIViewController {
         var out = ""
         let v = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?"
         out += "扩展 v\(v)    \(ProcessInfo.processInfo.operatingSystemVersionString)\n"
-        out += "日志文件 \(SBLog.fileSizeText)  内存 \(memLines.count) 行\n"
+        out += "日志文件 \(SBLog.fileSizeText)   共 \(memLines.count) 行\n"
+        if SBLog.isSharedFile {
+            out += "共享状态：APP 和 EXT 写同一个文件（App Group 可用）\n"
+        } else {
+            out += "共享状态：⚠️ App Group 不可用，各进程写各自的文件\n"
+        }
+        out += "行首 APP/EXT 表示这条日志由谁产生\n"
         out += String(repeating: "─", count: 44) + "\n"
 
         if keep.isEmpty {
