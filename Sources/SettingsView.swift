@@ -184,6 +184,22 @@ struct SettingsView: View {
             }
             .disabled(m.checkingUpdate)
 
+            // 自测：强制走一遍更新流程，不管当前是不是最新版
+            //
+            // 已经是新版时，「检查更新并安装」只会提示「已是最新」，
+            // 走不到下载和跳转 —— 想验证 apple-magnifier 到底跳谁都难。
+            // 这个按钮无视版本，直接下载当前 release 的 IPA 并尝试跳转。
+            Button {
+                m.runUpdateSelfTest()
+            } label: {
+                HStack {
+                    Image(systemName: "testtube.2")
+                    Text("自测更新流程（含跳转）")
+                }
+            }
+            .disabled(m.checkingUpdate)
+            .foregroundStyle(.blue)
+
             // 下载进度
             if m.updateDownloadProgress >= 0 {
                 VStack(alignment: .leading, spacing: 4) {

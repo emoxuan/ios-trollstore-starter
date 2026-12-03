@@ -798,6 +798,97 @@ final class SBModel: ObservableObject {
         showShareSheet = true
     }
 
+    // MARK: - 自测：验证「下载 + 自动跳转」这条链路
+
+    /// 强制走一遍更新流程，用于验证自动跳转是否正常
+    ///
+    /// 为什么需要这个：已经是新版时，正常「检查更新」只会提示「已是最新」，
+    /// 根本不会触发下载和跳转 —— 想验证 `apple-magnifier` 到底跳谁都没机会。
+    ///
+    /// 这个入口**不管版本是否最新**，直接下载当前 release 的 IPA 并尝试
+    /// 自动跳转 TrollStore。等于把更新流程当测试用例跑一遍。
+    ///
+    /// 结果会写进 statusText，界面上直接能看到走到哪一步：
+    ///   「自测：下载中…」→「自测：已调起 TrollStore」/「自测：跳转失败」
+    func runUpdateSelfTest() {
+        guard !checkingUpdate else { return }
+        checkingUpdate = true
+        updateInfo = nil
+        updateDownloadProgress = -1
+        statusText = "自测：正在查询最新 release…"
+
+        SBUpdater.shared.check { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+
+                switch result {
+                case .failure(let e):
+                    self.checkingUpdate = false
+                    self.updateAlertTitle = "自测失败：查询阶段"
+                    self.updateAlertMessage = e.localizedDescription
+                    self.showUpdateAlert = true
+
+                case .success(let info):
+                    self.updateInfo = info
+                    guard let ipa = info.ipaURL else {
+                        self.checkingUpdate = false
+                        self.updateAlertTitle = "自测失败：没有 IPA 地址"
+                        self.updateAlertMessage = "最新 release 里找不到 .ipa 附件。"
+                        self.showUpdateAlert = true
+                        return
+                    }
+
+                    self.statusText = "自测：正在下载 \(info.latestVersion)…"
+                    self.updateDownloadProgress = 0
+
+                    SBUpdater.shared.downloadIPA(from: ipa) { [weak self] p in
+                        guard let self else { return }
+                        self.updateDownloadProgress = p
+                    } completion: { [weak self] r in
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            self.checkingUpdate = false
+                            self.updateDownloadProgress = -1
+
+                            switch r {
+                            case .success(let file):
+                                self.updateIPAFile = file
+                                let ok = SBUpdater.shared.installWithTrollStore(ipaURL: ipa)
+                                self.statusText = ok
+                                    ? "自测：已调起 apple-magnifier 链接"
+                                    : "自测：本机没有 App 响应 apple-magnifier"
+                                self.updateAlertTitle = ok
+                                    ? "自测：已发出跳转请求"
+                                    : "自测：跳转请求发不出去"
+                                self.updateAlertMessage = ok
+                                    ? """
+                                      已调用 apple-magnifier://install。
+
+                                      · 跳到 TrollStore → scheme 归属正常，自动更新可用
+                                      · 跳到「放大器」→ scheme 被系统抢走了，需要用分享面板
+                                      · 没任何反应 → TrollStore 的 URL Scheme 开关没开
+
+                                      IPA 已下载到 App 的 Documents，也可以用下方按钮走分享面板。
+                                      """
+                                    : """
+                                      系统认为没有 App 能处理 apple-magnifier 链接。
+                                      通常是 TrollStore 的 URL Scheme 开关没开，
+                                      或者 TrollStore 的注册彻底失效了。
+                                      """
+                                self.showUpdateAlert = true
+
+                            case .failure(let e):
+                                self.updateAlertTitle = "自测失败：下载阶段"
+                                self.updateAlertMessage = e.localizedDescription
+                                self.showUpdateAlert = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// 打开 GitHub 仓库的 Releases 页面
     func openRepository() {
         if let url = URL(string: "https://github.com/\(SBUpdater.repo)/releases") {
