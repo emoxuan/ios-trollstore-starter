@@ -313,26 +313,56 @@ final class SBUpdater {
     /// 分享面板给的是「文件」，远端 https URL 会被当成链接，
     /// TrollStore 收不到可安装的 IPA。必须是本地的 .ipa 文件。
     func downloadIPA(from remote: URL,
+                     attempt: Int = 1,
                      progress: ((Double) -> Void)? = nil,
                      completion: @escaping (Result<URL, Error>) -> Void) {
+        // 走 CDN 直链这一步在国内网络下**偶发超时**（实测用户第一次点失败、
+        // 第二次成功）。所以失败后自动重试，最多 3 次，间隔递增。
+        //
+        // 为什么要重试而不是直接放弃：
+        //   这个下载是 1.4 MB 的小文件，网络抖动导致的失败占绝大多数，
+        //   重试一次就成的概率很高。直接弹「请手动下载」体验太差。
+        let maxAttempts = 3
+
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 60
-        cfg.timeoutIntervalForResource = 300
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 120
+        // 别用缓存：重试时如果拿到半截缓存会一直失败
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
 
         let task = URLSession(configuration: cfg).downloadTask(with: remote) { tmp, resp, err in
+            func retryOrFail(_ reason: Error) {
+                if attempt < maxAttempts {
+                    let delay = Double(attempt) * 1.5      // 1.5s, 3s
+                    DispatchQueue.global().asyncAfter(deadline: .now() + delay) {
+                        self.downloadIPA(from: remote,
+                                         attempt: attempt + 1,
+                                         progress: progress,
+                                         completion: completion)
+                    }
+                } else {
+                    completion(.failure(reason))
+                }
+            }
+
             if let e = err as NSError? {
-                completion(.failure(CheckError.network(Self.describe(e))))
+                retryOrFail(CheckError.network(Self.describe(e)))
                 return
             }
 
-            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                completion(.failure(CheckError.network("下载失败（HTTP \(code)）")))
+            guard let http = resp as? HTTPURLResponse else {
+                retryOrFail(CheckError.network("没有收到服务器响应"))
+                return
+            }
+
+            guard http.statusCode == 200 else {
+                // 4xx/5xx 里的 5xx 可以重试，4xx 重试也没用，但为了简单一起重试
+                retryOrFail(CheckError.network("下载失败（HTTP \(http.statusCode)）"))
                 return
             }
 
             guard let tmp else {
-                completion(.failure(CheckError.network("下载没有产生文件")))
+                retryOrFail(CheckError.network("下载没有产生文件"))
                 return
             }
 
@@ -356,12 +386,10 @@ final class SBUpdater {
             }
         }
 
-        // 进度回调
         if let progress {
             let obs = task.progress.observe(\.fractionCompleted) { p, _ in
                 DispatchQueue.main.async { progress(p.fractionCompleted) }
             }
-            // 存起来，防止被立刻释放；task 结束时会自己失效
             _ = obs
         }
 

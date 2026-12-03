@@ -737,7 +737,9 @@ final class SBModel: ObservableObject {
     private func downloadAndPrepare(_ info: SBUpdater.UpdateInfo) {
         guard let ipa = info.ipaURL else {
             checkingUpdate = false
-            SBUpdater.shared.openReleasePage(info.releasePage)
+            updateAlertTitle = "没有下载地址"
+            updateAlertMessage = "这个版本没有 .ipa 附件，无法自动安装。\n\n请到 Release 页面手动下载。"
+            showUpdateAlert = true
             return
         }
 
@@ -771,11 +773,14 @@ final class SBModel: ObservableObject {
                     }
 
                 case .failure(let e):
+                    // 不要自动打开网页 —— 实测用户第一次下载失败只是因为
+                    // 网络抖动，重试一次就成了。直接跳网页反而打断流程。
+                    // 现在失败只给提示，界面上「重试下载」按钮可再点。
                     self.updateAlertTitle = "下载失败"
                     self.updateAlertMessage = e.localizedDescription
-                        + "\n\n已为你打开下载页面，可手动保存后用 TrollStore 安装。"
+                        + "\n\n已自动重试 3 次仍失败。可以再点一次「检查更新并安装」重试，"
+                        + "或去 Release 页面手动下载。"
                     self.showUpdateAlert = true
-                    SBUpdater.shared.openReleasePage(info.releasePage)
                 }
             }
         }
