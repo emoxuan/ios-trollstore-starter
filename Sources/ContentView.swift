@@ -40,24 +40,56 @@ struct ContentView: View {
         )) { item in
             FilePreviewSheet(item: item)
         }
-        .alert("确认删除？", isPresented: Binding(
-            get: { model.pendingDelete != nil },
-            set: { if !$0 { model.pendingDelete = nil } }
-        ), presenting: model.pendingDelete) { item in
-            Button("删除", role: .destructive) {
-                model.confirmDelete(item)
-                model.pendingDelete = nil
+        // 合并成一个 alert
+        //
+        // **不要在同一视图上并排挂两个 .alert。**
+        // SwiftUI 只保证一个生效，后挂的会顶掉先挂的 ——
+        // 原来这里同时有「确认删除」和「检查更新结果」两个 alert，
+        // 结果是更新失败时弹出的其实是删除确认（或者什么都不弹）。
+        //
+        // 这两个动作永远不会同时发生（要删文件时不会同时弹更新结果），
+        // 所以合并安全：用 pendingDelete 是否存在决定显示哪一套按钮。
+        .alert(alertTitle, isPresented: alertPresented) {
+            if let pending = model.pendingDelete {
+                Button("删除", role: .destructive) {
+                    model.confirmDelete(pending)
+                    model.pendingDelete = nil
+                }
+                Button("取消", role: .cancel) { model.pendingDelete = nil }
+            } else {
+                Button("好", role: .cancel) { model.showUpdateAlert = false }
             }
-            Button("取消", role: .cancel) { model.pendingDelete = nil }
-        } message: { item in
-            Text("「\(item.name)」会从电脑上一并删除，无法恢复。")
-        }
-        .alert(model.updateAlertTitle, isPresented: $model.showUpdateAlert) {
-            // 现在这个弹窗只用于「检查更新失败」，成功时会直接跳 TrollStore
-            Button("好", role: .cancel) {}
         } message: {
-            Text(model.updateAlertMessage)
+            Text(alertMessage)
         }
+    }
+
+    // MARK: - 统一 alert 的数据源
+
+    /// 当前该显示哪个 alert 的标题
+    private var alertTitle: String {
+        if model.pendingDelete != nil { return "确认删除？" }
+        return model.updateAlertTitle
+    }
+
+    private var alertMessage: String {
+        if let pending = model.pendingDelete {
+            return "「\(pending.name)」会从电脑上一并删除，无法恢复。"
+        }
+        return model.updateAlertMessage
+    }
+
+    /// 合并后的显示开关：任一来源有内容就弹
+    private var alertPresented: Binding<Bool> {
+        Binding(
+            get: { model.pendingDelete != nil || model.showUpdateAlert },
+            set: { on in
+                if !on {
+                    model.pendingDelete = nil
+                    model.showUpdateAlert = false
+                }
+            }
+        )
     }
 }
 

@@ -354,6 +354,15 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.ARTIFACT_NAME }}
+          # 必须显式指定，否则 tag 打在主分支**当前 HEAD** 上，
+          # 而不是触发本次构建的提交。
+          #
+          # action-gh-release 文档：
+          #   target_commitish: ... Defaults to repository default branch.
+          #
+          # 踩过（CrashBox v1.8.2 / v1.9.2）：CI 跑之前又推了一次提交，
+          # 结果 tag 名叫 ...-abc1234，实际指向后一个提交。
+          target_commitish: ${{ github.sha }}
           name: ${{ env.ARTIFACT_NAME }}
           body_path: ${{ env.NOTES_FILE }}
           files: ${{ runner.temp }}/${{ env.IPA_NAME }}

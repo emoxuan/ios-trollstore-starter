@@ -3,8 +3,15 @@ import UIKit
 
 /// 自我更新：检查 GitHub Releases 的最新版本，并可一键交给 TrollStore 安装
 ///
-/// 不依赖 GitHub API（有匿名限流，随时会 403）：
-/// 走 `releases/latest` 的 302 跳转，从 Location 里取 tag 名，稳定且无限制。
+/// **不用 GitHub REST API**（匿名 60 次/小时/IP，实测会被打满 → 403）。
+/// 分两级：
+///
+///   1. `releases.atom` —— 不限流，第一条就是最新 release 的 tag。
+///      缺点是没有附件列表，但我们的 tag 名 == 文件名，可以推导。
+///   2. `releases/latest` 的 302 Location —— 兜底。
+///      依赖 GitHub 对「latest」的内部判断，tag 不规范时可能跳错页。
+///
+/// 任一成功即可。实测两者都指向同一个 tag。
 final class SBUpdater {
 
     static let shared = SBUpdater()
@@ -58,12 +65,85 @@ final class SBUpdater {
 
     /// 检查最新版本
     func check(completion: @escaping (Result<UpdateInfo, Error>) -> Void) {
-        guard let url = URL(string: "https://github.com/\(Self.repo)/releases/latest") else {
+        checkViaAtom { [weak self] result in
+            switch result {
+            case .success(let info):
+                completion(.success(info))
+            case .failure(let atomErr):
+                guard let self else { return }
+                self.checkViaLatestRedirect { r2 in
+                    switch r2 {
+                    case .success(let info):
+                        completion(.success(info))
+                    case .failure:
+                        // 两个都失败：报 atom 的原因（更可能说明真实问题）
+                        completion(.failure(atomErr))
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 方式一：atom（不限流）
+
+    private func checkViaAtom(completion: @escaping (Result<UpdateInfo, Error>) -> Void) {
+        guard let url = URL(string:
+            "https://github.com/\(Self.repo)/releases.atom") else {
             completion(.failure(CheckError.parseFailed))
             return
         }
 
-        // 不跟随跳转，只读 Location
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 20
+        req.setValue("ShareBridge", forHTTPHeaderField: "User-Agent")
+        req.setValue("application/atom+xml", forHTTPHeaderField: "Accept")
+
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+            guard let self else { return }
+
+            if let e = err as NSError? {
+                completion(.failure(CheckError.network(Self.describe(e))))
+                return
+            }
+
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200, let data,
+                  let xml = String(data: data, encoding: .utf8),
+                  let tag = Self.firstEntryTitle(in: xml) else {
+                completion(.failure(CheckError.noRelease))
+                return
+            }
+
+            self.buildInfo(tag: tag, completion: completion)
+        }.resume()
+    }
+
+    /// 取 atom 里第一个 <entry> 的 <title>
+    ///
+    /// 注意：`<feed>` 自己也有一个 `<title>`，必须先定位 `<entry>`
+    /// 再往后找 title，否则会拿到 "Release notes from xxx"。
+    static func firstEntryTitle(in xml: String) -> String? {
+        guard let entryRange = xml.range(of: "<entry>") else { return nil }
+        let tail = xml[entryRange.lowerBound...]
+        guard let titleRange = tail.range(of: "<title>") else { return nil }
+        guard let endRange = tail.range(of: "</title>",
+                                        range: titleRange.upperBound..<tail.endIndex) else {
+            return nil
+        }
+        let raw = String(tail[titleRange.upperBound..<endRange.lowerBound])
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+    }
+
+    // MARK: - 方式二：/releases/latest 的 302（兜底）
+
+    private func checkViaLatestRedirect(completion: @escaping (Result<UpdateInfo, Error>) -> Void) {
+        guard let url = URL(string:
+            "https://github.com/\(Self.repo)/releases/latest") else {
+            completion(.failure(CheckError.parseFailed))
+            return
+        }
+
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 20
         let session = URLSession(configuration: cfg, delegate: NoRedirect(), delegateQueue: nil)
@@ -76,42 +156,44 @@ final class SBUpdater {
                 return
             }
 
-            guard let http = resp as? HTTPURLResponse else {
-                completion(.failure(CheckError.parseFailed))
-                return
-            }
-
-            // 302 → Location 里带 tag
-            guard let loc = http.value(forHTTPHeaderField: "Location"),
+            guard let http = resp as? HTTPURLResponse,
+                  let loc = http.value(forHTTPHeaderField: "Location"),
                   let tag = loc.components(separatedBy: "/releases/tag/").last,
                   !tag.isEmpty else {
-                // 没有跳转说明还没有 release
                 completion(.failure(CheckError.noRelease))
                 return
             }
 
-            let cleanedTag = tag.removingPercentEncoding ?? tag
-            let latest = Self.parseVersion(from: cleanedTag)
-            let newer = Self.isNewer(latest: latest, current: Self.currentVersion)
-
-            let pageURL = URL(string: "https://github.com/\(Self.repo)/releases/tag/\(cleanedTag)")
-                ?? URL(string: "https://github.com/\(Self.repo)/releases")!
-
-            // 附件地址遵循固定命名规则
-            let ipaURL = URL(string:
-                "https://github.com/\(Self.repo)/releases/download/\(cleanedTag)/\(cleanedTag).ipa")
-
-            self.fetchNotes(tag: cleanedTag) { notes in
-                completion(.success(UpdateInfo(
-                    latestVersion: latest,
-                    latestTag: cleanedTag,
-                    releasePage: pageURL,
-                    ipaURL: ipaURL,
-                    isNewer: newer,
-                    notes: notes
-                )))
-            }
+            self.buildInfo(tag: tag.removingPercentEncoding ?? tag,
+                           completion: completion)
         }.resume()
+    }
+
+    // MARK: - 组装结果
+
+    private func buildInfo(tag cleanedTag: String,
+                           completion: @escaping (Result<UpdateInfo, Error>) -> Void) {
+        let latest = Self.parseVersion(from: cleanedTag)
+        let newer = Self.isNewer(latest: latest, current: Self.currentVersion)
+
+        let pageURL = URL(string:
+            "https://github.com/\(Self.repo)/releases/tag/\(cleanedTag)")
+            ?? URL(string: "https://github.com/\(Self.repo)/releases")!
+
+        // 附件地址遵循固定命名规则：tag == 文件名（去掉 .ipa）
+        let ipaURL = URL(string:
+            "https://github.com/\(Self.repo)/releases/download/\(cleanedTag)/\(cleanedTag).ipa")
+
+        fetchNotes(tag: cleanedTag) { notes in
+            completion(.success(UpdateInfo(
+                latestVersion: latest,
+                latestTag: cleanedTag,
+                releasePage: pageURL,
+                ipaURL: ipaURL,
+                isNewer: newer,
+                notes: notes
+            )))
+        }
     }
 
     /// 从 tag 里抠出版本号：ShareBridge-v2.1.4-b1-ad0a687 → 2.1.4
