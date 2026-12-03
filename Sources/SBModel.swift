@@ -78,6 +78,13 @@ final class SBModel: ObservableObject {
     @Published var updateAlertTitle = ""
     @Published var updateAlertMessage = ""
 
+    /// 下载新版 IPA 的进度（0...1），-1 表示没在下载
+    @Published var updateDownloadProgress: Double = -1
+
+    /// 下载好、准备交给 TrollStore 的本地 IPA
+    /// 有值就弹系统分享面板，用户选 TrollStore 安装
+    @Published var updateIPAFile: URL?
+
     // MARK: - 诊断
 
     @Published var showDiagnostics = false
@@ -685,21 +692,23 @@ final class SBModel: ObservableObject {
         guard !checkingUpdate else { return }
         checkingUpdate = true
         updateInfo = nil
+        updateDownloadProgress = -1
 
         SBUpdater.shared.check { [weak self] result in
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.checkingUpdate = false
 
                 switch result {
                 case .success(let info):
                     self.updateInfo = info
                     if info.isNewer {
-                        self.installUpdate(info)
+                        self.downloadAndPrepare(info)
                     } else {
+                        self.checkingUpdate = false
                         self.statusText = "已是最新版本 \(SBUpdater.currentVersion)"
                     }
                 case .failure(let e):
+                    self.checkingUpdate = false
                     self.updateAlertTitle = "检查更新失败"
                     self.updateAlertMessage = e.localizedDescription
                     self.showUpdateAlert = true
@@ -708,14 +717,56 @@ final class SBModel: ObservableObject {
         }
     }
 
-    func installUpdate(_ info: SBUpdater.UpdateInfo) {
+    // MARK: - 更新：下载 → 交给 TrollStore
+
+    /// 下载新版 IPA 到 Documents，然后弹分享面板让用户选 TrollStore
+    ///
+    /// **为什么不再直接用 apple-magnifier://install**
+    ///
+    /// 那个 scheme 本来是系统「放大器」的。TrollStore 靠改写
+    /// LaunchServices 注册来抢它，但两个 App 都声明了同一个 scheme，
+    /// 谁生效取决于注册状态：
+    ///   - 设备重启后注册没重新生效 → 跳进「放大器」
+    ///   - 重建图标缓存后同理
+    ///   - 持久化助手没装好时也会失效
+    ///
+    /// 实测这台 iPad（iOS 16.4.1 + TrollStore 2.1）就是跳放大器。
+    ///
+    /// 新流程：把 IPA 落到本地，再弹系统分享面板。
+    /// TrollStore 注册了 `com.apple.itunes.ipa` 文档类型，
+    /// 分享面板里一定能看到它，用户点一下就装 —— 不依赖 scheme 归属。
+    private func downloadAndPrepare(_ info: SBUpdater.UpdateInfo) {
         guard let ipa = info.ipaURL else {
+            checkingUpdate = false
             SBUpdater.shared.openReleasePage(info.releasePage)
             return
         }
-        if !SBUpdater.shared.installWithTrollStore(ipaURL: ipa) {
-            statusText = "无法调起 TrollStore，已打开下载页"
-            SBUpdater.shared.openReleasePage(info.releasePage)
+
+        updateDownloadProgress = 0
+        statusText = "正在下载 \(info.latestVersion)…"
+
+        SBUpdater.shared.downloadIPA(from: ipa) { [weak self] p in
+            guard let self else { return }
+            self.updateDownloadProgress = p
+        } completion: { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.checkingUpdate = false
+                self.updateDownloadProgress = -1
+
+                switch result {
+                case .success(let file):
+                    self.statusText = "已下载，选 TrollStore 安装"
+                    // 有值就弹分享面板（SettingsView 里监听）
+                    self.updateIPAFile = file
+                case .failure(let e):
+                    self.updateAlertTitle = "下载失败"
+                    self.updateAlertMessage = e.localizedDescription
+                        + "\n\n已为你打开下载页面，可手动保存后用 TrollStore 安装。"
+                    self.showUpdateAlert = true
+                    SBUpdater.shared.openReleasePage(info.releasePage)
+                }
+            }
         }
     }
 

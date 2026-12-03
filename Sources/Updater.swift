@@ -271,8 +271,29 @@ final class SBUpdater {
 
     /// 用 TrollStore 的 URL Scheme 直接安装
     ///
-    /// apple-magnifier://install?url=<IPA_URL>
-    /// TrollStore 1.3+ 支持，会自动走它自己的安装流程（可覆盖安装）。
+    /// `apple-magnifier://install?url=<IPA_URL>`
+    /// TrollStore 1.3+ 会接管系统「放大器」的 scheme，走它自己的安装流程。
+    ///
+    /// ⚠️ **不可靠，已降级为兜底。** 原因：
+    ///
+    /// `apple-magnifier` 是**系统放大器 App 自带的 scheme**
+    /// （com.apple.Magnifier 的 Info.plist 里注册的）。
+    /// TrollStore 靠替换 LaunchServices 的注册来抢这个 scheme，
+    /// 但两者都声明了它，谁赢取决于注册顺序：
+    ///
+    ///   - 设备重启后，若 TrollStore 的注册没重新生效 → 跳进「放大器」
+    ///   - 图标缓存重建（Rebuild Icon Cache）后同理
+    ///   - 装了多个 TrollStore 版本 / 持久化助手没装好时也会失效
+    ///
+    /// 实测这台 iPad（iOS 16.4.1 + TrollStore 2.1）就是跳进了放大器。
+    /// 社区项目 AppStore++ 也专门加过「检测 apple-magnifier 到底归谁」的逻辑。
+    ///
+    /// 所以安装流程改成三级：
+    ///   1. 把 IPA 存进 Documents，弹系统分享面板 → 用户选 TrollStore
+    ///      （TrollStore 注册了 com.apple.itunes.ipa 文档类型，
+    ///       分享面板里一定会出现，这条路最稳）
+    ///   2. 试 apple-magnifier://install
+    ///   3. 打开 Release 页面手动下载
     @discardableResult
     func installWithTrollStore(ipaURL: URL) -> Bool {
         var comps = URLComponents()
@@ -284,6 +305,67 @@ final class SBUpdater {
         guard UIApplication.shared.canOpenURL(url) else { return false }
         UIApplication.shared.open(url)
         return true
+    }
+
+    /// 把远端 IPA 下载到本地 Documents，返回文件 URL
+    ///
+    /// 为什么要下载到本地再分享，而不是直接把远端 URL 丢给分享面板：
+    /// 分享面板给的是「文件」，远端 https URL 会被当成链接，
+    /// TrollStore 收不到可安装的 IPA。必须是本地的 .ipa 文件。
+    func downloadIPA(from remote: URL,
+                     progress: ((Double) -> Void)? = nil,
+                     completion: @escaping (Result<URL, Error>) -> Void) {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 300
+
+        let task = URLSession(configuration: cfg).downloadTask(with: remote) { tmp, resp, err in
+            if let e = err as NSError? {
+                completion(.failure(CheckError.network(Self.describe(e))))
+                return
+            }
+
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                completion(.failure(CheckError.network("下载失败（HTTP \(code)）")))
+                return
+            }
+
+            guard let tmp else {
+                completion(.failure(CheckError.network("下载没有产生文件")))
+                return
+            }
+
+            let name = remote.lastPathComponent.isEmpty
+                ? "ShareBridge-update.ipa" : remote.lastPathComponent
+
+            let fm = FileManager.default
+            guard let docs = fm.urls(for: .documentDirectory,
+                                     in: .userDomainMask).first else {
+                completion(.failure(CheckError.network("找不到 Documents 目录")))
+                return
+            }
+
+            let dest = docs.appendingPathComponent(name)
+            try? fm.removeItem(at: dest)
+            do {
+                try fm.moveItem(at: tmp, to: dest)
+                completion(.success(dest))
+            } catch {
+                completion(.failure(error))
+            }
+        }
+
+        // 进度回调
+        if let progress {
+            let obs = task.progress.observe(\.fractionCompleted) { p, _ in
+                DispatchQueue.main.async { progress(p.fractionCompleted) }
+            }
+            // 存起来，防止被立刻释放；task 结束时会自己失效
+            _ = obs
+        }
+
+        task.resume()
     }
 
     /// 兜底：打开 Release 页面让用户手动下载

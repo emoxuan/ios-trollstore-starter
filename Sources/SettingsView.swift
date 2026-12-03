@@ -20,6 +20,20 @@ struct SettingsView: View {
             }
             .navigationTitle("配置")
             .scrollDismissesKeyboard(.interactively)
+            // 下载完新版 IPA 后弹系统分享面板，用户选 TrollStore 安装
+            //
+            // 为什么不用 apple-magnifier:// 直接装：
+            // 那个 scheme 是系统「放大器」的，TrollStore 只是抢注册。
+            // 设备重启 / 重建图标缓存后注册可能失效，就跳进放大器了。
+            // 分享面板走 CFBundleDocumentTypes，不依赖 scheme 归属，稳得多。
+            .sheet(isPresented: Binding(
+                get: { m.updateIPAFile != nil },
+                set: { if !$0 { m.updateIPAFile = nil } }
+            )) {
+                if let file = m.updateIPAFile {
+                    ShareSheet(url: file)
+                }
+            }
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
@@ -173,6 +187,16 @@ struct SettingsView: View {
             }
             .disabled(m.checkingUpdate)
 
+            // 下载进度
+            if m.updateDownloadProgress >= 0 {
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: m.updateDownloadProgress)
+                    Text("下载中 \(Int(m.updateDownloadProgress * 100))%")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             // 查完的结果就地显示，不再弹窗
             if let info = m.updateInfo {
                 if info.isNewer {
@@ -213,7 +237,7 @@ struct SettingsView: View {
         } header: {
             Text("关于")
         } footer: {
-            Text("「检查更新并安装」会自动读最新版本，有新版时直接调起 TrollStore 覆盖安装，不需要先删除。\n需要 TrollStore 设置里开启 URL Scheme。")
+            Text("「检查更新并安装」会读最新版本并下载 IPA，然后弹分享面板 —— 选 TrollStore 即可覆盖安装，不需要先删除。\n\n走分享面板而不是 apple-magnifier:// 链接，是因为那个 scheme 属于系统「放大器」，重启设备后 TrollStore 的注册可能失效，会跳错应用。")
         }
     }
 }
