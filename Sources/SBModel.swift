@@ -81,9 +81,11 @@ final class SBModel: ObservableObject {
     /// 下载新版 IPA 的进度（0...1），-1 表示没在下载
     @Published var updateDownloadProgress: Double = -1
 
-    /// 下载好、准备交给 TrollStore 的本地 IPA
-    /// 有值就弹系统分享面板，用户选 TrollStore 安装
+    /// 下载好的本地 IPA（自动安装跳错时用分享面板兜底）
     @Published var updateIPAFile: URL?
+
+    /// 是否弹分享面板
+    @Published var showShareSheet = false
 
     // MARK: - 诊断
 
@@ -717,24 +719,21 @@ final class SBModel: ObservableObject {
         }
     }
 
-    // MARK: - 更新：下载 → 交给 TrollStore
+    // MARK: - 更新：下载 → 自动安装（失败可手动分享）
 
-    /// 下载新版 IPA 到 Documents，然后弹分享面板让用户选 TrollStore
+    /// 下载新版 IPA，然后**优先走 apple-magnifier 自动安装**
     ///
-    /// **为什么不再直接用 apple-magnifier://install**
+    /// `apple-magnifier://install` 能一键跳 TrollStore，体验最好。
+    /// 但它依赖 TrollStore 抢到系统放大器的 scheme 注册 ——
+    /// 设备重启 / 图标缓存重建后注册可能失效，就跳进放大器了。
+    /// （官方 README：图标缓存重载后所有 TrollStore App 会退回 User 状态，
+    ///   唯一解法是装 Persistence Helper。）
     ///
-    /// 那个 scheme 本来是系统「放大器」的。TrollStore 靠改写
-    /// LaunchServices 注册来抢它，但两个 App 都声明了同一个 scheme，
-    /// 谁生效取决于注册状态：
-    ///   - 设备重启后注册没重新生效 → 跳进「放大器」
-    ///   - 重建图标缓存后同理
-    ///   - 持久化助手没装好时也会失效
-    ///
-    /// 实测这台 iPad（iOS 16.4.1 + TrollStore 2.1）就是跳放大器。
-    ///
-    /// 新流程：把 IPA 落到本地，再弹系统分享面板。
-    /// TrollStore 注册了 `com.apple.itunes.ipa` 文档类型，
-    /// 分享面板里一定能看到它，用户点一下就装 —— 不依赖 scheme 归属。
+    /// 所以流程是：
+    ///   1. 下载到 Documents
+    ///   2. 试 apple-magnifier 自动安装（用户想要的一键体验）
+    ///   3. 同时把本地文件留着，界面上给一个「打不开？改用分享面板」按钮
+    ///      —— 跳错了随时能补救，不用重新下载
     private func downloadAndPrepare(_ info: SBUpdater.UpdateInfo) {
         guard let ipa = info.ipaURL else {
             checkingUpdate = false
@@ -756,9 +755,21 @@ final class SBModel: ObservableObject {
 
                 switch result {
                 case .success(let file):
-                    self.statusText = "已下载，选 TrollStore 安装"
-                    // 有值就弹分享面板（SettingsView 里监听）
+                    // 先把本地文件存好，分享面板兜底要用
                     self.updateIPAFile = file
+
+                    // 再试自动安装
+                    if SBUpdater.shared.installWithTrollStore(ipaURL: ipa) {
+                        self.statusText = "已调起 TrollStore，若无反应请用分享面板"
+                    } else {
+                        // canOpenURL 返回 false：本机没有 App 能处理这个 scheme
+                        self.statusText = "无法自动安装，请用分享面板"
+                        self.updateAlertTitle = "无法自动安装"
+                        self.updateAlertMessage = "本机没有 App 响应 apple-magnifier 链接。\n\n已下载好 IPA，请用「分享面板安装」按钮，选 TrollStore。"
+                        self.showUpdateAlert = true
+                        self.showShareSheet = true
+                    }
+
                 case .failure(let e):
                     self.updateAlertTitle = "下载失败"
                     self.updateAlertMessage = e.localizedDescription
@@ -768,6 +779,18 @@ final class SBModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// 用系统分享面板安装（用户点「改用分享面板」时调用）
+    ///
+    /// 这条路**不经过 URL scheme**，走的是 TrollStore 注册的
+    /// `com.apple.itunes.ipa` 文档类型，注册状态再乱也能用。
+    func installViaShareSheet() {
+        guard updateIPAFile != nil else {
+            statusText = "还没有下载好的安装包，请先点「检查更新并安装」"
+            return
+        }
+        showShareSheet = true
     }
 
     /// 打开 GitHub 仓库的 Releases 页面

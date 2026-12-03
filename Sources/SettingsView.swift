@@ -26,10 +26,7 @@ struct SettingsView: View {
             // 那个 scheme 是系统「放大器」的，TrollStore 只是抢注册。
             // 设备重启 / 重建图标缓存后注册可能失效，就跳进放大器了。
             // 分享面板走 CFBundleDocumentTypes，不依赖 scheme 归属，稳得多。
-            .sheet(isPresented: Binding(
-                get: { m.updateIPAFile != nil },
-                set: { if !$0 { m.updateIPAFile = nil } }
-            )) {
+            .sheet(isPresented: $m.showShareSheet) {
                 if let file = m.updateIPAFile {
                     ShareSheet(url: file)
                 }
@@ -197,6 +194,23 @@ struct SettingsView: View {
                 }
             }
 
+            // 自动安装失败 / 跳错 App 时的兜底入口
+            //
+            // apple-magnifier 是系统放大器的 scheme，TrollStore 只是抢注册，
+            // 重启或重建图标缓存后可能失效。这个按钮走分享面板，
+            // 不依赖 scheme，随时能补救。
+            if m.updateIPAFile != nil, !m.checkingUpdate {
+                Button {
+                    m.installViaShareSheet()
+                } label: {
+                    HStack {
+                        Image(systemName: "square.and.arrow.up")
+                        Text("改用分享面板安装")
+                    }
+                }
+                .foregroundStyle(.blue)
+            }
+
             // 查完的结果就地显示，不再弹窗
             if let info = m.updateInfo {
                 if info.isNewer {
@@ -237,7 +251,7 @@ struct SettingsView: View {
         } header: {
             Text("关于")
         } footer: {
-            Text("「检查更新并安装」会读最新版本并下载 IPA，然后弹分享面板 —— 选 TrollStore 即可覆盖安装，不需要先删除。\n\n走分享面板而不是 apple-magnifier:// 链接，是因为那个 scheme 属于系统「放大器」，重启设备后 TrollStore 的注册可能失效，会跳错应用。")
+            Text("「检查更新并安装」会下载 IPA 并自动调起 TrollStore 覆盖安装。\n\n若跳进了「放大器」或没反应，说明 TrollStore 的 URL Scheme 注册失效了（重启设备 / 重建图标缓存后常见）—— 点「改用分享面板安装」，选 TrollStore 即可，不用重新下载。\n\n彻底解决：TrollStore 设置里点 Install Persistence Helper，装到「提示」这类系统 App 上，重启后能一键恢复注册。")
         }
     }
 }

@@ -34,7 +34,7 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: ShareBridge
-        CFBundleShortVersionString: "2.9.1"
+        CFBundleShortVersionString: "2.9.2"
         CFBundleVersion: "1"
         UILaunchScreen:
           UIColorName: ""
@@ -81,7 +81,7 @@ targets:
         # 那种模式下方向锁死在竖屏，Info.plist 里写什么方向都没用。
         # 要真正适配 iPad，必须先打开 iPad 设备族。
         TARGETED_DEVICE_FAMILY: "1,2"
-        MARKETING_VERSION: "2.9.1"
+        MARKETING_VERSION: "2.9.2"
         CURRENT_PROJECT_VERSION: "1"
 
   # ---------- 分享扩展 ----------
@@ -98,7 +98,7 @@ targets:
       path: ShareExtension/Info.plist
       properties:
         CFBundleDisplayName: 传到ShareBridge
-        CFBundleShortVersionString: "2.9.1"
+        CFBundleShortVersionString: "2.9.2"
         CFBundleVersion: "1"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.share-services
