@@ -379,6 +379,9 @@ jobs:
         run: python -m pip install --upgrade pip pyinstaller pystray pillow
 
       - name: 编译 Windows 接收端
+        env:
+          PYTHONUTF8: '1'
+          PYTHONIOENCODING: utf-8
         run: python windows/build_exe.py
 
       - name: 打包为 ZIP

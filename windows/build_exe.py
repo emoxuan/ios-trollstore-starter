@@ -33,17 +33,17 @@ def main():
         "--specpath", WORK,
         os.path.join(HERE, "sharebridge.py"),
     ]
-    print("PyInstaller 开始构建...")
+    print("PyInstaller build starting...")
     r = subprocess.run(cmd)
     if r.returncode != 0:
-        raise SystemExit("构建失败")
+        raise SystemExit("PyInstaller build failed")
 
     out = os.path.join(DIST, "ShareBridge")
     for name in TRAY_FILES:
         src = os.path.join(HERE, name)
         if os.path.isfile(src):
             shutil.copy2(src, os.path.join(out, name))
-    print(f"构建完成: {os.path.join(out, 'ShareBridge.exe')}")
+    print(f"Build complete: {os.path.join(out, 'ShareBridge.exe')}")
 
 
 if __name__ == "__main__":
