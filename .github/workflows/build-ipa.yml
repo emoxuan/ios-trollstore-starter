@@ -29,7 +29,7 @@ permissions:
 jobs:
   build-ipa:
     runs-on: macos-26           # arm64 标准 runner，公开仓库免费不限分钟
-    timeout-minutes: 20         # 防止卡死一路跑到 6 小时上限
+    timeout-minutes: 25         # 防止卡死一路跑到 6 小时上限
     outputs:
       artifact_name: ${{ steps.pack.outputs.artifact_name }}
       ipa_name: ${{ steps.pack.outputs.ipa_name }}
