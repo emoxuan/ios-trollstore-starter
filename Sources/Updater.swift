@@ -330,7 +330,11 @@ final class SBUpdater {
         // 别用缓存：重试时如果拿到半截缓存会一直失败
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
 
-        let task = URLSession(configuration: cfg).downloadTask(with: remote) { tmp, resp, err in
+        let dlSession = URLSession(configuration: cfg)
+        var obs: NSKeyValueObservation?
+        let task = dlSession.downloadTask(with: remote) { tmp, resp, err in
+            obs?.invalidate()
+            obs = nil
             func retryOrFail(_ reason: Error) {
                 if attempt < maxAttempts {
                     let delay = Double(attempt) * 1.5      // 1.5s, 3s
@@ -387,13 +391,13 @@ final class SBUpdater {
         }
 
         if let progress {
-            let obs = task.progress.observe(\.fractionCompleted) { p, _ in
+            obs = task.progress.observe(\.fractionCompleted) { p, _ in
                 DispatchQueue.main.async { progress(p.fractionCompleted) }
             }
-            _ = obs
         }
 
         task.resume()
+        dlSession.finishTasksAndInvalidate()
     }
 
     /// 兜底：打开 Release 页面让用户手动下载

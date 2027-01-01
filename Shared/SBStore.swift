@@ -15,6 +15,7 @@ enum SBStore {
     private static let kLan = "sb_lan"
     private static let kWan = "sb_wan"
     private static let kToken = "sb_token"
+    private static let kLastGoodBase = "sb_last_good_base"
     private static let fileName = "sb_config.json"
 
     // MARK: - 后端探测
@@ -192,6 +193,33 @@ enum SBStore {
 
     static var candidates: [String] {
         [lan, wan].filter { !$0.isEmpty }
+    }
+
+    /// 上次验证可用的地址（通过 App Group 在主 App 与分享扩展之间共享）
+    static var lastGoodBase: String {
+        if let d = UserDefaults(suiteName: appGroup),
+           let s = d.string(forKey: kLastGoodBase), !s.isEmpty {
+            return s
+        }
+        return UserDefaults.standard.string(forKey: kLastGoodBase) ?? ""
+    }
+
+    static func setLastGoodBase(_ base: String) {
+        guard !base.isEmpty else { return }
+        if let d = UserDefaults(suiteName: appGroup) {
+            d.set(base, forKey: kLastGoodBase)
+            d.synchronize()
+        }
+        UserDefaults.standard.set(base, forKey: kLastGoodBase)
+    }
+
+    /// 按「上次可用 → 局域网 → 公网」排序，避免蜂窝网每次先等局域网超时
+    static var orderedCandidates: [String] {
+        let all = candidates
+        guard all.count > 1 else { return all }
+        let last = lastGoodBase
+        guard all.contains(last) else { return all }
+        return [last] + all.filter { $0 != last }
     }
 
     static var ready: Bool {

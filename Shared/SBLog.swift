@@ -32,11 +32,14 @@ enum SBLog {
         let level: Level
         let cat: String
         let text: String
+        let formatted: String
 
-        var formatted: String {
-            let f = DateFormatter()
-            f.dateFormat = "HH:mm:ss.SSS"
-            return "\(f.string(from: at)) \(SBLog.procTag) \(level.rawValue) [\(cat)] \(text)"
+        init(at: Date, level: Level, cat: String, text: String, formatted: String) {
+            self.at = at
+            self.level = level
+            self.cat = cat
+            self.text = text
+            self.formatted = formatted
         }
     }
 
@@ -54,10 +57,13 @@ enum SBLog {
     private static let lock = NSLock()
     private static var ring: [Line] = []
     private static let ringLimit = 3000
+    private static let maxFileBytes: Int64 = 2 * 1024 * 1024   // 2 MB 上限
+    private static let trimKeepBytes: Int = 1 * 1024 * 1024    // 截断后保留尾部 1 MB
+    private static var writesSinceTrim = 0
 
-    private static let stamp: DateFormatter = {
+    private static let lineStamp: DateFormatter = {
         let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm:ss.SSS"
+        f.dateFormat = "HH:mm:ss.SSS"
         return f
     }()
 
@@ -79,33 +85,52 @@ enum SBLog {
     static func e(_ cat: String, _ text: String) { write(.error, cat, text) }
 
     private static func write(_ level: Level, _ cat: String, _ text: String) {
-        let line = Line(at: Date(), level: level, cat: cat, text: text)
+        let now = Date()
 
-        // 锁要包住「进环形缓冲 + 落盘」两步。
-        // 只保护 ring 的话，两个线程的 appendToFile 会交错写同一文件，
-        // 日志会串行。
+        // 锁要包住「格式化 + 进环形缓冲 + 落盘」三步（DateFormatter 非线程安全）。
         lock.lock()
+        let formatted = "\(lineStamp.string(from: now)) \(procTag) \(level.rawValue) [\(cat)] \(text)"
+        let line = Line(at: now, level: level, cat: cat, text: text, formatted: formatted)
         ring.append(line)
         if ring.count > ringLimit {
             ring.removeFirst(ring.count - ringLimit)
         }
-        appendToFile(line.formatted)
+        appendToFile(formatted)
         lock.unlock()
     }
 
-    /// 立即落盘。失败就静默 —— 日志本身不能成为新的故障源。
+    /// 立即落盘：使用 POSIX O_APPEND 保证主 App 与扩展跨进程追加不互相覆盖，
+    /// 超过 2 MB 自动截断保留尾部 1 MB，防止日志文件无限膨胀。
     private static func appendToFile(_ s: String) {
         guard let data = (s + "\n").data(using: .utf8) else { return }
         let url = fileURL
 
-        if !FileManager.default.fileExists(atPath: url.path) {
-            try? data.write(to: url)
-            return
+        writesSinceTrim += 1
+        if writesSinceTrim >= 200 {
+            writesSinceTrim = 0
+            trimIfNeeded(url)
         }
-        guard let h = try? FileHandle(forWritingTo: url) else { return }
-        defer { try? h.close() }
-        _ = try? h.seekToEnd()
-        try? h.write(contentsOf: data)
+
+        let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+        guard fd >= 0 else { return }
+        defer { Darwin.close(fd) }
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            _ = Darwin.write(fd, base, raw.count)
+        }
+    }
+
+    private static func trimIfNeeded(_ url: URL) {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let n = attrs[.size] as? NSNumber,
+              n.int64Value > maxFileBytes,
+              let full = try? Data(contentsOf: url),
+              full.count > trimKeepBytes else { return }
+        var tail = full.suffix(trimKeepBytes)
+        if let nl = tail.firstIndex(of: UInt8(ascii: "\n")) {
+            tail = tail.suffix(from: tail.index(after: nl))
+        }
+        try? Data(tail).write(to: url, options: .atomic)
     }
 
     // MARK: - 读

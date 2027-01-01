@@ -292,8 +292,11 @@ final class SBModel: ObservableObject {
 
     // MARK: - 上传
 
+    private var uploadCancelled = false
+
     func startUpload() {
         guard !uploading, !pickedFiles.isEmpty else { return }
+        uploadCancelled = false
         uploading = true
         progress = 0
         statusText = "准备上传…"
@@ -303,6 +306,14 @@ final class SBModel: ObservableObject {
         var sentBefore: Int64 = 0
 
         func next(_ idx: Int) {
+            if self.uploadCancelled {
+                DispatchQueue.main.async {
+                    self.uploading = false
+                    self.progress = 0
+                    self.statusText = "已取消"
+                }
+                return
+            }
             guard idx < list.count else {
                 DispatchQueue.main.async {
                     self.uploading = false
@@ -314,7 +325,7 @@ final class SBModel: ObservableObject {
                 return
             }
             let f = list[idx]
-            let isLan = !SBStore.lan.isEmpty
+            let isLan = (SBUploader.shared.orderedCandidates().first == SBStore.lan) && !SBStore.lan.isEmpty
             let big = f.bytes > SBUploader.chunkThreshold
 
             DispatchQueue.main.async {
@@ -324,13 +335,23 @@ final class SBModel: ObservableObject {
             }
 
             let onProgress: (Double) -> Void = { [weak self] p in
+                guard let self, !self.uploadCancelled else { return }
                 let overall = total > 0
                     ? (Double(sentBefore) + p * Double(f.bytes)) / Double(total)
                     : p
-                DispatchQueue.main.async { self?.progress = overall }
+                DispatchQueue.main.async { self.progress = overall }
             }
 
             let onDone: (Result<SBUploader.UploadResult, Error>) -> Void = { [weak self] result in
+                guard let self else { return }
+                if self.uploadCancelled {
+                    DispatchQueue.main.async {
+                        self.uploading = false
+                        self.progress = 0
+                        self.statusText = "已取消"
+                    }
+                    return
+                }
                 // 记一笔本地上传历史，成功失败都留痕
                 switch result {
                 case .success(let r):
@@ -342,6 +363,10 @@ final class SBModel: ObservableObject {
                         success: true,
                         note: big ? "分块" : "直传"
                     ))
+                    try? FileManager.default.removeItem(at: f.url)
+                    DispatchQueue.main.async {
+                        self.pickedFiles.removeAll { $0.id == f.id }
+                    }
                 case .failure(let e):
                     SBUploader.shared.addRecord(SBUploader.Record(
                         name: f.name,
@@ -352,13 +377,13 @@ final class SBModel: ObservableObject {
                         note: e.localizedDescription
                     ))
                     DispatchQueue.main.async {
-                        self?.statusText = "\(f.name) 失败：\(e.localizedDescription)"
+                        self.statusText = "\(f.name) 失败：\(e.localizedDescription)"
                     }
+                    try? FileManager.default.removeItem(at: f.url)
                 }
-                DispatchQueue.main.async { self?.reloadHistory() }
+                DispatchQueue.main.async { self.reloadHistory() }
 
                 sentBefore += f.bytes
-                try? FileManager.default.removeItem(at: f.url)
                 next(idx + 1)
             }
 
@@ -386,6 +411,7 @@ final class SBModel: ObservableObject {
 
     /// 取消上传
     func cancelUpload() {
+        uploadCancelled = true
         SBUploader.shared.cancelUpload()
         uploading = false
         progress = 0
@@ -480,13 +506,15 @@ final class SBModel: ObservableObject {
         // 先用可用地址，不要硬用局域网。
         // 手机走蜂窝网时局域网不通，之前会直接「无法生成下载链接」。
         SBUploader.shared.resolveBase { [weak self] resolved in
-            guard let self else { return }
-            guard let base = resolved,
-                  let url = SBUploader.shared.fileURL(id: f.id, via: base) else {
-                DispatchQueue.main.async { self.statusText = "无法连接服务器" }
-                return
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard let base = resolved,
+                      let url = SBUploader.shared.fileURL(id: f.id, via: base) else {
+                    self.statusText = "无法连接服务器"
+                    return
+                }
+                self.beginOpen(f, url: url)
             }
-            self.beginOpen(f, url: url)
         }
     }
 
@@ -626,15 +654,15 @@ final class SBModel: ObservableObject {
 
         // 批量删除也要先选出可用地址，否则手机用蜂窝网时整批全失败
         SBUploader.shared.resolveBase { [weak self] resolved in
-            guard let self else { return }
-            guard let base = resolved else {
-                DispatchQueue.main.async {
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard let base = resolved else {
                     self.batchDeleting = false
                     self.statusText = "删除失败：没有可用的服务器地址"
+                    return
                 }
-                return
+                self.runBatchDelete(targets: targets, base: base)
             }
-            self.runBatchDelete(targets: targets, base: base)
         }
     }
 

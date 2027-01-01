@@ -12,6 +12,7 @@ final class SBUploader {
 
     private let session: URLSession
     private var observers: [TaskProgressObserver] = []
+    private let observersLock = NSLock()
 
     private init() {
         let cfg = URLSessionConfiguration.default
@@ -280,7 +281,8 @@ final class SBUploader {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue(SBStore.token, forHTTPHeaderField: "X-Token")
-        req.setValue(filename, forHTTPHeaderField: "X-Filename")
+        let encodedName = filename.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "file"
+        req.setValue(encodedName, forHTTPHeaderField: "X-Filename")
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         req.setValue("iPhone", forHTTPHeaderField: "X-Device")
 
@@ -289,15 +291,17 @@ final class SBUploader {
         capReq("POST", url, headers: req.allHTTPHeaderFields ?? [:],
                bodyBytes: Int(Self.fileSize(fileURL)))
 
+        var uploadTaskRef: URLSessionUploadTask?
         let task = session.uploadTask(with: req, fromFile: fileURL) { [weak self] data, resp, err in
             guard let self else { return }
+            if let t = uploadTaskRef { self.dropObservers(uploadTask: t) }
 
             if let e = err as NSError? {
                 self.capErr(url, e)
                 let msg = Self.describe(e)
                 self.log(Trace(time: Date(), method: "POST", url: url.absoluteString,
                                status: "失败", detail: msg, ok: false))
-                if e.domain == NSURLErrorDomain, index + 1 < list.count {
+                if e.domain == NSURLErrorDomain, e.code != NSURLErrorCancelled, index + 1 < list.count {
                     SBLog.w(SBLog.Cat.http, "换下一个地址重试")
                     self.attemptUpload(list: list, index: index + 1, fileURL: fileURL,
                                        filename: filename, progress: progress, completion: completion)
@@ -327,39 +331,37 @@ final class SBUploader {
 
             self.log(Trace(time: Date(), method: "POST", url: url.absoluteString,
                            status: "\(code)", detail: String(body.prefix(120)), ok: false))
+            // 5xx（如 Cloudflare 502/503/504）说明当前线路不可用，尝试切换备用地址
+            if code >= 500, index + 1 < list.count {
+                SBLog.w(SBLog.Cat.http, "HTTP \(code)，换下一个地址重试")
+                self.attemptUpload(list: list, index: index + 1, fileURL: fileURL,
+                                   filename: filename, progress: progress, completion: completion)
+                return
+            }
             completion(.failure(SBError.serverRejected(code, String(body.prefix(200)))))
         }
+        uploadTaskRef = task
 
         let observer = TaskProgressObserver(uploadTask: task) { [weak self] p in
             progress(p)
             if p >= 1.0 { self?.dropObservers(uploadTask: task) }
         }
+        observersLock.lock()
         observers.append(observer)
+        observersLock.unlock()
         task.resume()
     }
 
     // MARK: - 地址选择
 
-    /// 上次验证可用的地址，优先使用，避免每次都先撞局域网超时
-    private static let kLastGoodBase = "sb_last_good_base"
-
-    /// 按「上次可用 → 局域网 → 公网」排序
-    ///
-    /// 之前多处直接用 candidates.first（永远是局域网），
-    /// 手机用 5G 时局域网必然超时，导致预览/删除/分块上传全部失败。
-    /// 现在统一走这个顺序，并且记住上次成功过的地址。
+    /// 按「上次可用 → 局域网 → 公网」排序（通过 App Group 与分享扩展共享）
     func orderedCandidates() -> [String] {
-        let all = SBStore.candidates
-        guard all.count > 1 else { return all }
-
-        let last = UserDefaults.standard.string(forKey: Self.kLastGoodBase) ?? ""
-        guard all.contains(last) else { return all }
-        return [last] + all.filter { $0 != last }
+        SBStore.orderedCandidates
     }
 
-    /// 记录某个地址可用
+    /// 记录某个地址可用（写入 App Group，主 App 与扩展共享）
     func rememberGood(_ base: String) {
-        UserDefaults.standard.set(base, forKey: Self.kLastGoodBase)
+        SBStore.setLastGoodBase(base)
     }
 
     /// 依次尝试候选地址，返回第一个能连通的
@@ -410,7 +412,9 @@ final class SBUploader {
     }
 
     private func dropObservers(uploadTask: URLSessionUploadTask) {
+        observersLock.lock()
         observers.removeAll { $0.task === uploadTask }
+        observersLock.unlock()
     }
 
     // MARK: - 分块上传（大文件 + 断点续传）
@@ -453,13 +457,14 @@ final class SBUploader {
         return cancelFlag
     }
 
-    // 分块会话缓存：key = "文件名|字节数"
+    // 分块会话缓存：key = "文件名|字节数|分块大小"（防止局域网 4MB 与公网 1MB 混用损坏文件）
     private static let chunkSessionsKey = "sb_chunk_sessions"
 
     private struct ChunkSession: Codable {
         let uploadId: String
         let name: String
         let size: Int64
+        let chunkBytes: Int?
         var sent: [Int]
     }
 
@@ -533,15 +538,15 @@ final class SBUploader {
             return
         }
 
-        // 找可复用的会话
-        let key = "\(filename)|\(size)"
+        // 找可复用的会话（必须同分块大小，防止局域网 4MB / 公网 1MB 混用导致合并损坏）
+        let key = "\(filename)|\(size)|\(chunkBytes)"
         var sessions = loadSessions()
         var session: ChunkSession
-        if let old = sessions[key], old.size == size {
+        if let old = sessions[key], old.size == size, old.chunkBytes == chunkBytes {
             session = old
         } else {
             session = ChunkSession(uploadId: UUID().uuidString.replacingOccurrences(of: "-", with: ""),
-                                   name: filename, size: size, sent: [])
+                                   name: filename, size: size, chunkBytes: chunkBytes, sent: [])
         }
         var sentSet = Set(session.sent.filter { $0 >= 0 && $0 < total })
 
@@ -625,7 +630,7 @@ final class SBUploader {
                 SBLog.i(SBLog.Cat.http, "   分块 \(i + 1)/\(total) offset=\(offset) len=\(len)")
             }
 
-            URLSession.shared.dataTask(with: req) { respData, resp, err in
+            self.session.dataTask(with: req) { respData, resp, err in
                 if self.isCancelled {
                     cleanup()
                     completion(.failure(SBError.network("已取消")))
@@ -707,12 +712,13 @@ final class SBUploader {
         req.httpMethod = "POST"
         req.timeoutInterval = 300      // 合并大文件要时间
         req.setValue(SBStore.token, forHTTPHeaderField: "X-Token")
+        req.setValue("iPhone", forHTTPHeaderField: "X-Device")
         req.setValue("0", forHTTPHeaderField: "Content-Length")
 
         SBLog.i(SBLog.Cat.http, "分块合并: uploadId=\(session.uploadId) name=\(filename) size=\(size)")
         capReq("POST", url, headers: req.allHTTPHeaderFields ?? [:], bodyBytes: 0)
 
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+        self.session.dataTask(with: req) { [weak self] data, resp, err in
             guard let self else { return }
             if let e = err as NSError? {
                 self.capErr(url, e)

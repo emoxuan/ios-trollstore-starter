@@ -46,13 +46,25 @@ struct PickedImage: Transferable {
                     NSLocalizedDescriptionKey: "图片太大，请用「分享」方式传"
                 ])
             }
+            let ext = Self.detectImageExtension(data)
             let stamp = Int(Date().timeIntervalSince1970)
             let rand = String(UUID().uuidString.prefix(6))
-            let name = "IMG-\(stamp)-\(rand).jpg"
+            let name = "IMG-\(stamp)-\(rand).\(ext)"
             let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
             try data.write(to: url)
             return PickedImage(file: PickedFile(name: name, url: url, bytes: Int64(data.count)))
         }
+    }
+
+    private static func detectImageExtension(_ data: Data) -> String {
+        guard data.count >= 12 else { return "jpg" }
+        let b = [UInt8](data.prefix(12))
+        if b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47 { return "png" }
+        if b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46 { return "gif" }
+        if b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46 &&
+           b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50 { return "webp" }
+        if b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70 { return "heic" }
+        return "jpg"
     }
 }
 
@@ -223,12 +235,16 @@ struct VideoPlayerView: View {
             switch item.status {
             case .readyToPlay:
                 buffering = false
+                t.invalidate()
+                timer = nil
             case .failed:
                 t.invalidate()
+                timer = nil
                 errorText = item.error?.localizedDescription ?? "解码失败"
             case .unknown:
                 if ticks > 40 {          // 20 秒
                     t.invalidate()
+                    timer = nil
                     errorText = "连接超时，检查电脑端是否运行、是否同一 Wi-Fi"
                 }
             @unknown default:
@@ -448,48 +464,54 @@ struct DiagnosticsView: View {
     }
 
     private func rebuild() {
-        // 用 mergedText 而不是 recent：App Group 可用时，
-        // 主 App 和扩展写同一个 sb_diag.log，合并后在这里能同时看到
-        // APP 和 EXT 两侧的日志。只读内存的话永远只看得到自己。
-        let all = SBLog.mergedText(limit: 3000)
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map(String.init)
+        let currentFilter = filter
+        let fallbackText = text
+        DispatchQueue.global(qos: .utility).async {
+            // 用 mergedText 而不是 recent：App Group 可用时，
+            // 主 App 和扩展写同一个 sb_diag.log，合并后在这里能同时看到
+            // APP 和 EXT 两侧的日志。只读内存的话永远只看得到自己。
+            let all = SBLog.mergedText(limit: 3000)
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .map(String.init)
 
-        let keep: [String]
-        switch filter {
-        case 1: keep = all.filter { $0.contains(" WRN ") || $0.contains(" ERR ") }
-        case 2: keep = all.filter { $0.contains(" ERR ") }
-        case 3: keep = all.filter { $0.contains("[http]") }
-        default: keep = all
-        }
-
-        let shared = SBLog.isSharedFile
-        var out = "ShareBridge \(SBUpdater.currentVersion)   \(ProcessInfo.processInfo.operatingSystemVersionString)\n"
-        out += "日志文件 \(SBLog.fileSizeText)   共 \(all.count) 行\n"
-        if shared {
-            out += "共享状态：APP 和 EXT 写同一个文件（App Group 可用）\n"
-        } else {
-            out += "共享状态：⚠️ App Group 不可用，各进程写各自的文件\n"
-        }
-        out += "行首 APP/EXT 表示这条日志由谁产生\n"
-        out += String(repeating: "─", count: 44) + "\n"
-
-        if keep.isEmpty {
-            out += "(当前过滤条件下没有日志)\n\n"
-            out += "提示：\n"
-            out += "· 所有接口都会记录，包括 ping / upload / chunk /\n"
-            out += "  chunk-complete / uploads / delete / file\n"
-            out += "· 想给作者看，点右上角「导出」\n"
-            // 没有日志时把旧的文本模式内容带上，保证老调用方不空手而归
-            if !text.isEmpty {
-                out += "\n" + String(repeating: "─", count: 44) + "\n"
-                out += text
+            let keep: [String]
+            switch currentFilter {
+            case 1: keep = all.filter { $0.contains(" WRN ") || $0.contains(" ERR ") }
+            case 2: keep = all.filter { $0.contains(" ERR ") }
+            case 3: keep = all.filter { $0.contains("[http]") }
+            default: keep = all
             }
-        } else {
-            out += keep.joined(separator: "\n")
-        }
 
-        if out != snapshot { snapshot = out }
+            let shared = SBLog.isSharedFile
+            var out = "ShareBridge \(SBUpdater.currentVersion)   \(ProcessInfo.processInfo.operatingSystemVersionString)\n"
+            out += "日志文件 \(SBLog.fileSizeText)   共 \(all.count) 行\n"
+            if shared {
+                out += "共享状态：APP 和 EXT 写同一个文件（App Group 可用）\n"
+            } else {
+                out += "共享状态：⚠️ App Group 不可用，各进程写各自的文件\n"
+            }
+            out += "行首 APP/EXT 表示这条日志由谁产生\n"
+            out += String(repeating: "─", count: 44) + "\n"
+
+            if keep.isEmpty {
+                out += "(当前过滤条件下没有日志)\n\n"
+                out += "提示：\n"
+                out += "· 所有接口都会记录，包括 ping / upload / chunk /\n"
+                out += "  chunk-complete / uploads / delete / file\n"
+                out += "· 想给作者看，点右上角「导出」\n"
+                // 没有日志时把旧的文本模式内容带上，保证老调用方不空手而归
+                if !fallbackText.isEmpty {
+                    out += "\n" + String(repeating: "─", count: 44) + "\n"
+                    out += fallbackText
+                }
+            } else {
+                out += keep.joined(separator: "\n")
+            }
+
+            DispatchQueue.main.async {
+                if out != snapshot { snapshot = out }
+            }
+        }
     }
 
     /// 导出成有名字的 .txt，避免存到「文件」里变成「文本」

@@ -36,7 +36,15 @@ struct ContentView: View {
         }
         .sheet(item: Binding(
             get: { model.previewItem?.remoteURL == nil ? model.previewItem : nil },
-            set: { if $0 == nil { model.previewItem = nil } }
+            set: { newItem in
+                if newItem == nil {
+                    if let prev = model.previewItem, prev.remoteURL == nil,
+                       prev.url.lastPathComponent.hasPrefix("view-") {
+                        try? FileManager.default.removeItem(at: prev.url)
+                    }
+                    model.previewItem = nil
+                }
+            }
         )) { item in
             FilePreviewSheet(item: item)
         }

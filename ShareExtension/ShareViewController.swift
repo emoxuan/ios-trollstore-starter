@@ -37,12 +37,24 @@ class ShareViewController: UIViewController {
     private let saveButton = UIButton(type: .system)
     private var configBox: UIStackView!
 
-    private var uploadTask: URLSessionUploadTask?
+    private var uploadTask: URLSessionTask?
+    private var progressObs: NSKeyValueObservation?
     private var pendingFile: URL?
     private var pendingName = ""
     private var pendingSize: Int64 = 0
     private var attemptIndex = 0
     private var candidates: [String] = []
+
+    // 多选分享队列状态
+    private var remainingProviders: [NSItemProvider] = []
+    private var totalItemCount = 0
+    private var currentItemIndex = 0
+    private var succeededItems: [String] = []
+    private var failedItems: [String] = []
+    private var lastViaLan = false
+    private var cancelled = false
+
+    private static let chunkThreshold: Int64 = 8 * 1024 * 1024
 
     private lazy var session: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -51,6 +63,12 @@ class ShareViewController: UIViewController {
         cfg.waitsForConnectivity = false
         return URLSession(configuration: cfg, delegate: nil, delegateQueue: nil)
     }()
+
+    deinit {
+        progressObs?.invalidate()
+        progressObs = nil
+        session.invalidateAndCancel()
+    }
 
     // MARK: - 生命周期
 
@@ -302,15 +320,51 @@ class ShareViewController: UIViewController {
         }
 
         let providers = items.compactMap { $0.attachments }.flatMap { $0 }
-        guard let provider = providers.first else {
+        guard !providers.isEmpty else {
             SBLog.e(SBLog.Cat.provider, "providers 为空")
             showResult(ok: false, title: "没有附件", detail: "这个分享项里没有文件")
             return
         }
 
+        remainingProviders = providers
+        totalItemCount = providers.count
+        currentItemIndex = 0
+        succeededItems = []
+        failedItems = []
+        cancelled = false
+        processNextProvider()
+    }
+
+    private func processNextProvider() {
+        if cancelled { return }
+        guard currentItemIndex < remainingProviders.count else {
+            let okCount = succeededItems.count
+            let failCount = failedItems.count
+            if failCount == 0 {
+                showResult(ok: true,
+                           title: "已保存 \(okCount) 个文件",
+                           detail: succeededItems.prefix(4).joined(separator: "\n")
+                               + (okCount > 4 ? "\n等共 \(okCount) 个" : ""))
+            } else {
+                showResult(ok: okCount > 0,
+                           title: "完成 \(okCount)/\(totalItemCount)",
+                           detail: "失败 \(failCount) 个：" + failedItems.prefix(3).joined(separator: "、"))
+            }
+            return
+        }
+
+        let provider = remainingProviders[currentItemIndex]
+        currentItemIndex += 1
+        if totalItemCount > 1 {
+            DispatchQueue.main.async {
+                self.statusLabel.text = "正在读取 \(self.currentItemIndex)/\(self.totalItemCount)…"
+                self.statusLabel.textColor = .label
+            }
+        }
+
         // 分支一：public.file-url
         let isFileURL = provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
-        SBLog.i(SBLog.Cat.provider, "hasItemConformingTo(public.file-url) = \(isFileURL)")
+        SBLog.i(SBLog.Cat.provider, "[\(currentItemIndex)/\(totalItemCount)] hasItemConformingTo(public.file-url) = \(isFileURL)")
 
         if isFileURL {
             SBLog.i(SBLog.Cat.file, "分支：file-url → loadItem")
@@ -324,11 +378,39 @@ class ShareViewController: UIViewController {
             provider.hasItemConformingToTypeIdentifier($0.identifier)
         }) else {
             SBLog.e(SBLog.Cat.file, "所有候选 UTType 都不匹配: \(order.map { $0.identifier })")
-            showResult(ok: false, title: "不支持的类型", detail: "无法识别这个文件")
+            finishCurrentItem(ok: false, name: "第 \(currentItemIndex) 项", viaLan: false,
+                              title: "不支持的类型", detail: "无法识别这个文件")
             return
         }
         SBLog.i(SBLog.Cat.file, "分支：loadFileRepresentation, type=\(type.identifier)")
         loadFromProvider(provider, type: type)
+    }
+
+    private func finishCurrentItem(ok: Bool, name: String, viaLan: Bool,
+                                   title: String, detail: String) {
+        DispatchQueue.main.async {
+            self.progressObs?.invalidate()
+            self.progressObs = nil
+            self.uploadTask = nil
+            if let f = self.pendingFile {
+                try? FileManager.default.removeItem(at: f)
+                self.pendingFile = nil
+            }
+            if self.cancelled { return }
+
+            if ok {
+                self.succeededItems.append(name)
+                self.lastViaLan = viaLan
+            } else {
+                self.failedItems.append(name)
+            }
+
+            if self.totalItemCount <= 1 {
+                self.showResult(ok: ok, title: title, detail: detail)
+            } else {
+                self.processNextProvider()
+            }
+        }
     }
 
     /// file-url 路线
@@ -408,8 +490,9 @@ class ShareViewController: UIViewController {
             }
             guard let url else {
                 SBLog.e(SBLog.Cat.file, "loadFileRepresentation 未返回 URL")
-                self.showResult(ok: false, title: "读取文件失败",
-                                detail: err?.localizedDescription ?? "未拿到文件地址")
+                self.finishCurrentItem(ok: false, name: "第 \(self.currentItemIndex) 项", viaLan: false,
+                                       title: "读取文件失败",
+                                       detail: err?.localizedDescription ?? "未拿到文件地址")
                 return
             }
 
@@ -464,11 +547,14 @@ class ShareViewController: UIViewController {
                 SBLog.i(SBLog.Cat.file, "暂存完成: \(staged.lastPathComponent)")
             } catch {
                 SBLog.error(SBLog.Cat.file, "暂存失败", error)
-                self.showResult(ok: false, title: "暂存失败", detail: error.localizedDescription)
+                self.finishCurrentItem(ok: false, name: name, viaLan: false,
+                                       title: "暂存失败", detail: error.localizedDescription)
                 return
             }
 
-            self.beginUpload(staged: staged, name: name)
+            DispatchQueue.main.async {
+                self.beginUpload(staged: staged, name: name)
+            }
         }
     }
 
@@ -481,29 +567,34 @@ class ShareViewController: UIViewController {
         guard size > 0 else {
             SBLog.e(SBLog.Cat.file, "文件为空，中止")
             try? FileManager.default.removeItem(at: staged)
-            showResult(ok: false, title: "文件为空", detail: name)
+            finishCurrentItem(ok: false, name: name, viaLan: false, title: "文件为空", detail: name)
             return
         }
 
         pendingFile = staged
         pendingName = name
         pendingSize = size
-        candidates = SBStore.candidates
+        // 优先使用 App Group 共享的「上次可用地址」，蜂窝网不再先等局域网 20 秒超时
+        candidates = SBStore.orderedCandidates
         attemptIndex = 0
         SBLog.i(SBLog.Cat.http, "候选地址序列: \(candidates)")
-        uploadNext()
+        if size > Self.chunkThreshold {
+            uploadChunkedNext()
+        } else {
+            uploadNext()
+        }
     }
 
     // MARK: - 上传（全程抓包）
 
     private func uploadNext() {
-        guard let file = pendingFile else { return }
+        guard !cancelled, let file = pendingFile else { return }
 
         guard attemptIndex < candidates.count else {
             SBLog.e(SBLog.Cat.http, "所有候选地址都失败 (尝试了 \(attemptIndex) 个)")
-            try? FileManager.default.removeItem(at: file)
-            showResult(ok: false, title: "都没连上",
-                       detail: "局域网和公网都不可用\n检查电脑端是否在运行")
+            finishCurrentItem(ok: false, name: pendingName, viaLan: false,
+                              title: "都没连上",
+                              detail: "局域网和公网都不可用\n检查电脑端是否在运行")
             return
         }
 
@@ -526,26 +617,31 @@ class ShareViewController: UIViewController {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue(SBStore.token, forHTTPHeaderField: "X-Token")
-        req.setValue(pendingName, forHTTPHeaderField: "X-Filename")
+        let encodedName = pendingName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "file"
+        req.setValue(encodedName, forHTTPHeaderField: "X-Filename")
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         req.setValue("iPhone", forHTTPHeaderField: "X-Device")
 
         SBLog.i(SBLog.Cat.http, "→ \(req.httpMethod ?? "-") \(url.absoluteString)")
         SBLog.i(SBLog.Cat.http, "   headers: X-Token=\(SBStore.token.prefix(4))...(len=\(SBStore.token.count))"
-                              + " X-Filename=\(pendingName)"
                               + " X-Device=iPhone")
         SBLog.i(SBLog.Cat.http, "   body: fromFile \(file.lastPathComponent) (\(pendingSize) B)")
 
+        let prefix = totalItemCount > 1 ? "[\(currentItemIndex)/\(totalItemCount)] " : ""
         DispatchQueue.main.async {
-            self.statusLabel.text = isLan ? "通过局域网上传…" : "通过公网上传…"
+            self.statusLabel.text = prefix + (isLan ? "通过局域网上传…" : "通过公网上传…")
             self.statusLabel.textColor = .label
             self.progressBar.isHidden = false
             self.progressBar.progress = 0
             self.detailLabel.text = "\(self.pendingName)\n\(self.humanSize(self.pendingSize))"
         }
 
-        uploadTask = session.uploadTask(with: req, fromFile: file) { [weak self] data, resp, err in
+        progressObs?.invalidate()
+        let task = session.uploadTask(with: req, fromFile: file) { [weak self] data, resp, err in
             guard let self else { return }
+            self.progressObs?.invalidate()
+            self.progressObs = nil
+            if self.cancelled { return }
 
             if let e = err as NSError? {
                 SBLog.e(SBLog.Cat.http, "← 网络错误 domain=\(e.domain) code=\(e.code) \(e.localizedDescription)")
@@ -553,7 +649,8 @@ class ShareViewController: UIViewController {
                     SBLog.e(SBLog.Cat.http, "   underlying [\(u.domain) \(u.code)] \(u.localizedDescription)")
                 }
 
-                if e.domain == NSURLErrorDomain, self.attemptIndex < self.candidates.count {
+                if e.domain == NSURLErrorDomain, e.code != NSURLErrorCancelled,
+                   self.attemptIndex < self.candidates.count {
                     SBLog.w(SBLog.Cat.http, "换下一个地址重试")
                     DispatchQueue.main.async {
                         self.detailLabel.text = "\(isLan ? "局域网" : "公网")不通，换地址重试…"
@@ -561,8 +658,8 @@ class ShareViewController: UIViewController {
                     self.uploadNext()
                     return
                 }
-                try? FileManager.default.removeItem(at: file)
-                self.showResult(ok: false, title: "上传失败", detail: e.localizedDescription)
+                self.finishCurrentItem(ok: false, name: self.pendingName, viaLan: isLan,
+                                       title: "上传失败", detail: e.localizedDescription)
                 return
             }
 
@@ -571,40 +668,217 @@ class ShareViewController: UIViewController {
             let body = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
 
             SBLog.i(SBLog.Cat.http, "← 状态码 \(code)")
-            if let h = http {
-                for (k, v) in h.allHeaderFields {
-                    SBLog.d(SBLog.Cat.http, "   resp header \(k): \(v)")
-                }
-            }
             SBLog.i(SBLog.Cat.http, "   响应体 \(data?.count ?? 0) B: \(body.prefix(300))")
 
             if code == 401 {
                 SBLog.e(SBLog.Cat.http, "401 令牌无效")
-                try? FileManager.default.removeItem(at: file)
-                self.showResult(ok: false, title: "令牌无效", detail: "在主 App 里重新填写令牌")
+                self.finishCurrentItem(ok: false, name: self.pendingName, viaLan: isLan,
+                                       title: "令牌无效", detail: "在主 App 里重新填写令牌")
+                return
+            }
+
+            if code >= 500, self.attemptIndex < self.candidates.count {
+                SBLog.w(SBLog.Cat.http, "HTTP \(code)，换下一个地址重试")
+                DispatchQueue.main.async {
+                    self.detailLabel.text = "\(isLan ? "局域网" : "公网")返回 \(code)，换地址重试…"
+                }
+                self.uploadNext()
                 return
             }
 
             if code == 200, let d = data,
                let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                (obj["ok"] as? Bool) == true {
-                try? FileManager.default.removeItem(at: file)
+                SBStore.setLastGoodBase(base)
                 let saved = obj["saved"] as? String ?? self.pendingName
                 let bytes = (obj["bytes"] as? NSNumber)?.int64Value ?? self.pendingSize
                 SBLog.i(SBLog.Cat.http, "上传成功 saved='\(saved)' bytes=\(bytes)")
-                self.showResult(ok: true,
-                                title: isLan ? "已通过局域网保存" : "已通过公网保存",
-                                detail: "\(saved)\n\(self.humanSize(bytes))\n已存入电脑")
+                self.finishCurrentItem(ok: true, name: saved, viaLan: isLan,
+                                       title: isLan ? "已通过局域网保存" : "已通过公网保存",
+                                       detail: "\(saved)\n\(self.humanSize(bytes))\n已存入电脑")
                 return
             }
 
             SBLog.e(SBLog.Cat.http, "服务端拒绝 HTTP \(code): \(body.prefix(200))")
-            try? FileManager.default.removeItem(at: file)
-            self.showResult(ok: false,
-                            title: "服务端拒绝（HTTP \(code)）",
-                            detail: body.isEmpty ? "无响应内容" : String(body.prefix(200)))
+            self.finishCurrentItem(ok: false, name: self.pendingName, viaLan: isLan,
+                                   title: "服务端拒绝（HTTP \(code)）",
+                                   detail: body.isEmpty ? "无响应内容" : String(body.prefix(200)))
         }
-        uploadTask?.resume()
+        uploadTask = task
+        progressObs = task.progress.observe(\.fractionCompleted) { [weak self] p, _ in
+            DispatchQueue.main.async {
+                self?.progressBar.progress = Float(p.fractionCompleted)
+            }
+        }
+        task.resume()
+    }
+
+    /// 大文件分块上传（> 8 MB），支持 Cloudflare Tunnel 绕过 100 MB / 100s 限制
+    private func uploadChunkedNext() {
+        guard !cancelled, let file = pendingFile else { return }
+
+        guard attemptIndex < candidates.count else {
+            SBLog.e(SBLog.Cat.http, "分块上传：所有候选地址都失败")
+            finishCurrentItem(ok: false, name: pendingName, viaLan: false,
+                              title: "都没连上",
+                              detail: "局域网和公网都不可用\n检查电脑端是否在运行")
+            return
+        }
+
+        let base = candidates[attemptIndex]
+        let isLan = (base == SBStore.lan)
+        attemptIndex += 1
+
+        let chunkBytes = isLan ? 4 * 1024 * 1024 : 1 * 1024 * 1024
+        let total = Int((pendingSize + Int64(chunkBytes) - 1) / Int64(chunkBytes))
+        let uploadId = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+
+        guard let handle = try? FileHandle(forReadingFrom: file) else {
+            finishCurrentItem(ok: false, name: pendingName, viaLan: isLan,
+                              title: "读取失败", detail: "无法打开暂存文件")
+            return
+        }
+
+        let prefix = totalItemCount > 1 ? "[\(currentItemIndex)/\(totalItemCount)] " : ""
+        DispatchQueue.main.async {
+            self.statusLabel.text = prefix + (isLan ? "局域网分块上传…" : "公网分块上传…")
+            self.statusLabel.textColor = .label
+            self.progressBar.isHidden = false
+            self.progressBar.progress = 0
+            self.detailLabel.text = "\(self.pendingName)\n\(self.humanSize(self.pendingSize))（共 \(total) 块）"
+        }
+
+        var index = 0
+        var retried = 0
+
+        func closeHandle() { try? handle.close() }
+
+        func sendNextChunk() {
+            if self.cancelled {
+                closeHandle()
+                return
+            }
+            if index >= total {
+                closeHandle()
+                completeChunks(base: base, isLan: isLan, uploadId: uploadId)
+                return
+            }
+
+            let i = index
+            let offset = UInt64(i) * UInt64(chunkBytes)
+            let len = min(chunkBytes, Int(self.pendingSize - Int64(offset)))
+            try? handle.seek(toOffset: offset)
+            guard let chunkData = try? handle.read(upToCount: len), !chunkData.isEmpty else {
+                closeHandle()
+                self.finishCurrentItem(ok: false, name: self.pendingName, viaLan: isLan,
+                                       title: "读取分块失败", detail: "第 \(i + 1)/\(total) 块")
+                return
+            }
+
+            guard var comps = URLComponents(string: base + "/api/chunk") else {
+                closeHandle(); self.uploadChunkedNext(); return
+            }
+            comps.queryItems = [
+                URLQueryItem(name: "uploadId", value: uploadId),
+                URLQueryItem(name: "name", value: self.pendingName),
+                URLQueryItem(name: "index", value: "\(i)"),
+                URLQueryItem(name: "total", value: "\(total)")
+            ]
+            guard let url = comps.url else {
+                closeHandle(); self.uploadChunkedNext(); return
+            }
+
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 90
+            req.setValue(SBStore.token, forHTTPHeaderField: "X-Token")
+            req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+            req.httpBody = chunkData
+
+            let task = self.session.dataTask(with: req) { [weak self] data, resp, err in
+                guard let self, !self.cancelled else { closeHandle(); return }
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if code == 200, let d = data,
+                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                   (obj["ok"] as? Bool) == true {
+                    retried = 0
+                    index += 1
+                    DispatchQueue.main.async {
+                        self.progressBar.progress = Float(index) / Float(total)
+                    }
+                    sendNextChunk()
+                    return
+                }
+
+                // 第 1 块就遇到网络错误或 5xx → 直接切备用线路，不等重试
+                if i == 0, (err != nil || code >= 500), self.attemptIndex < self.candidates.count {
+                    closeHandle()
+                    SBLog.w(SBLog.Cat.http, "分块首包失败(code=\(code))，切换备用地址")
+                    self.uploadChunkedNext()
+                    return
+                }
+                if code == 401 {
+                    closeHandle()
+                    self.finishCurrentItem(ok: false, name: self.pendingName, viaLan: isLan,
+                                           title: "令牌无效", detail: "在主 App 里重新填写令牌")
+                    return
+                }
+                if retried < 2 {
+                    retried += 1
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) { sendNextChunk() }
+                    return
+                }
+                closeHandle()
+                let msg = err?.localizedDescription ?? "HTTP \(code)"
+                self.finishCurrentItem(ok: false, name: self.pendingName, viaLan: isLan,
+                                       title: "分块上传失败", detail: "第 \(i + 1)/\(total) 块：\(msg)")
+            }
+            self.uploadTask = task
+            task.resume()
+        }
+
+        sendNextChunk()
+    }
+
+    private func completeChunks(base: String, isLan: Bool, uploadId: String) {
+        guard !cancelled,
+              var comps = URLComponents(string: base + "/api/chunk/complete") else { return }
+        comps.queryItems = [URLQueryItem(name: "uploadId", value: uploadId)]
+        guard let url = comps.url else { return }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 300
+        req.setValue(SBStore.token, forHTTPHeaderField: "X-Token")
+        req.setValue("iPhone", forHTTPHeaderField: "X-Device")
+        req.setValue("0", forHTTPHeaderField: "Content-Length")
+
+        DispatchQueue.main.async {
+            self.detailLabel.text = "\(self.pendingName)\n正在合并…"
+        }
+
+        let task = session.dataTask(with: req) { [weak self] data, resp, err in
+            guard let self, !self.cancelled else { return }
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 200, let d = data,
+               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               (obj["ok"] as? Bool) == true {
+                SBStore.setLastGoodBase(base)
+                let saved = obj["saved"] as? String ?? self.pendingName
+                let bytes = (obj["bytes"] as? NSNumber)?.int64Value ?? self.pendingSize
+                SBLog.i(SBLog.Cat.http, "分块上传成功 saved='\(saved)' bytes=\(bytes)")
+                self.finishCurrentItem(ok: true, name: saved, viaLan: isLan,
+                                       title: isLan ? "已通过局域网保存" : "已通过公网保存",
+                                       detail: "\(saved)\n\(self.humanSize(bytes))\n已存入电脑")
+                return
+            }
+            let body = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            let msg = err?.localizedDescription ?? "HTTP \(code) \(body.prefix(120))"
+            self.finishCurrentItem(ok: false, name: self.pendingName, viaLan: isLan,
+                                   title: "合并失败", detail: msg)
+        }
+        uploadTask = task
+        task.resume()
     }
 
     // MARK: - 抓包日志界面
@@ -637,7 +911,11 @@ class ShareViewController: UIViewController {
 
     @objc private func closeTapped() {
         SBLog.i(SBLog.Cat.life, "用户关闭扩展")
+        cancelled = true
+        progressObs?.invalidate()
+        progressObs = nil
         uploadTask?.cancel()
+        session.invalidateAndCancel()
         if let f = pendingFile { try? FileManager.default.removeItem(at: f) }
         extensionContext?.completeRequest(returningItems: [], completionHandler: nil)
     }
