@@ -1,6 +1,9 @@
-# ShareBridge iOS 端
+# ShareBridge（iOS 端 + Windows 接收端）
 
-把文件从 iPhone 传到运行 ShareBridge 的 Windows 电脑。
+把文件从 iPhone / iPad 传到运行 ShareBridge 的 Windows 电脑。
+
+- **iOS 端**：iOS / iPadOS 16.0+（64 位 `arm64`，通过 TrollStore 安装）
+- **Windows 接收端**：Windows 10/11（64 位 `x64` / `AMD64`，源码位于 `windows/`，Release 提供免安装 ZIP）
 
 **设计原则：安装包里不含任何凭据。** 服务器地址和令牌由你在 App 里首次填写，只存在本机。
 

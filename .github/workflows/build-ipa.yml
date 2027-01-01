@@ -322,16 +322,20 @@ jobs:
             echo ""
             echo "| 项目 | 值 |"
             echo "| --- | --- |"
-            echo "| 版本 | \`${ARTIFACT_NAME}\` |"
+            echo "| iOS 端 | \`${ARTIFACT_NAME}.ipa\`（iOS / iPadOS 16.0+，64 位 \`arm64\`） |"
+            echo "| Windows 端 | \`ShareBridge-Windows-x64-*.zip\`（Windows 10/11，64 位 \`x64\`） |"
             echo "| 提交 | \`${GITHUB_SHA}\` |"
             echo "| 构建 | [查看运行日志](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) |"
             echo ""
             echo "## 安装说明"
             echo ""
-            echo "未签名 IPA，用 TrollStore 安装。"
+            echo "### iOS 端（64 位 arm64）"
             echo ""
-            echo "**直接覆盖安装即可，不需要先卸载。**"
-            echo "配置和上传记录都会保留。"
+            echo "未签名 IPA，用 TrollStore 安装。**直接覆盖安装即可，不需要先卸载**，配置和上传记录都会保留。"
+            echo ""
+            echo "### Windows 端（64 位 x64）"
+            echo ""
+            echo "下载 \`ShareBridge-Windows-x64-*.zip\` 解压后直接运行 \`ShareBridge.exe\`（仅支持 64 位 Windows 10/11）。"
             echo ""
             echo "TrollStore 设置里的安装方式选 \`Custom\` 或 \`installd\` 都可以，两种都测过能正常用。"
             echo ""
@@ -389,7 +393,7 @@ jobs:
         run: |
           $ver = (Select-String -Path windows/sharebridge.py -Pattern '^VERSION\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           $sha = "${{ github.sha }}".Substring(0, 7)
-          $zipName = "ShareBridge-Windows-v$ver-$sha.zip"
+          $zipName = "ShareBridge-Windows-x64-v$ver-$sha.zip"
           $outPath = Join-Path $env:RUNNER_TEMP $zipName
           Compress-Archive -Path "windows/dist/ShareBridge" -DestinationPath $outPath -Force
           Write-Output "WIN_ZIP=$outPath" | Out-File -FilePath $env:GITHUB_ENV -Append
