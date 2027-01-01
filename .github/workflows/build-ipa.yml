@@ -274,10 +274,10 @@ jobs:
           VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist")
           BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_PATH/Info.plist")
 
-          # 产物命名：ShareBridge-v1.0.0-b<构建号>-<短提交号>.ipa
-          # 短提交号便于一眼对上某次构建，版本号跟着 project.yml 走
+          # 产物命名：ShareBridge-iOS-arm64-v<版本>-b<构建号>-<短提交号>.ipa
+          # 保持 tag == 文件名（去掉 .ipa），完全兼容旧版 App 的应用内更新解析
           SHA_SHORT=$(echo "${GITHUB_SHA}" | cut -c1-7)
-          BASE_NAME="ShareBridge-v${VERSION}-b${BUILD}-${SHA_SHORT}"
+          BASE_NAME="ShareBridge-iOS-arm64-v${VERSION}-b${BUILD}-${SHA_SHORT}"
           IPA_NAME="${BASE_NAME}.ipa"
 
           cd "$STAGE"
