@@ -274,10 +274,10 @@ jobs:
           VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist")
           BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_PATH/Info.plist")
 
-          # 产物命名：ShareBridge-iOS-arm64-v<版本>-b<构建号>-<短提交号>.ipa
-          # 保持 tag == 文件名（去掉 .ipa），完全兼容旧版 App 的应用内更新解析
+          # 产物命名：ShareBridge-v<版本>-b<构建号>-iOS-arm64-<短提交号>.ipa
+          # 版本号在前与历史 tag 保持同一前缀排序，tag == 文件名（去掉 .ipa）兼容旧版应用内更新
           SHA_SHORT=$(echo "${GITHUB_SHA}" | cut -c1-7)
-          BASE_NAME="ShareBridge-iOS-arm64-v${VERSION}-b${BUILD}-${SHA_SHORT}"
+          BASE_NAME="ShareBridge-v${VERSION}-b${BUILD}-iOS-arm64-${SHA_SHORT}"
           IPA_NAME="${BASE_NAME}.ipa"
 
           cd "$STAGE"
@@ -323,7 +323,7 @@ jobs:
             echo "| 项目 | 值 |"
             echo "| --- | --- |"
             echo "| iOS 端 | \`${ARTIFACT_NAME}.ipa\`（iOS / iPadOS 16.0+，64 位 \`arm64\`） |"
-            echo "| Windows 端 | \`ShareBridge-Windows-x64-*.zip\`（Windows 10/11，64 位 \`x64\`） |"
+            echo "| Windows 端 | \`ShareBridge-v*-Windows-x64-*.zip\`（Windows 10/11，64 位 \`x64\`） |"
             echo "| 提交 | \`${GITHUB_SHA}\` |"
             echo "| 构建 | [查看运行日志](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) |"
             echo ""
@@ -335,7 +335,7 @@ jobs:
             echo ""
             echo "### Windows 端（64 位 x64）"
             echo ""
-            echo "下载 \`ShareBridge-Windows-x64-*.zip\` 解压后直接运行 \`ShareBridge.exe\`（仅支持 64 位 Windows 10/11）。"
+            echo "下载 \`ShareBridge-v*-Windows-x64-*.zip\` 解压后直接运行 \`ShareBridge.exe\`（仅支持 64 位 Windows 10/11）。"
             echo ""
             echo "TrollStore 设置里的安装方式选 \`Custom\` 或 \`installd\` 都可以，两种都测过能正常用。"
             echo ""
@@ -393,7 +393,7 @@ jobs:
         run: |
           $ver = (Select-String -Path windows/sharebridge.py -Pattern '^VERSION\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           $sha = "${{ github.sha }}".Substring(0, 7)
-          $zipName = "ShareBridge-Windows-x64-v$ver-$sha.zip"
+          $zipName = "ShareBridge-v$ver-Windows-x64-$sha.zip"
           $outPath = Join-Path $env:RUNNER_TEMP $zipName
           Compress-Archive -Path "windows/dist/ShareBridge" -DestinationPath $outPath -Force
           Write-Output "WIN_ZIP=$outPath" | Out-File -FilePath $env:GITHUB_ENV -Append
